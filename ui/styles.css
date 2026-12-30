@@ -343,12 +343,6 @@ button {
   transform: translateY(-1px);
 }
 
-.icon-btn.primary {
-  background: var(--espresso);
-  border-color: var(--espresso);
-  color: var(--cream);
-}
-
 /* Toast / Banner */
 .toast-bar {
   display: flex;
@@ -690,10 +684,6 @@ button {
 
 .emp-bubble.replied:not(.selected) {
   background: #f4fdf8;
-}
-
-.emp-bubble.working {
-  border-color: var(--sky);
 }
 
 .emp-bubble.approval {
@@ -1370,8 +1360,6 @@ button {
   word-break: break-word;
 }
 
-.md-content h1,
-.md-content h2,
 .md-content h3 {
   margin: 12px 0 6px;
   font-size: 14px;
@@ -1382,8 +1370,7 @@ button {
   margin: 0 0 8px;
 }
 
-.md-content ul,
-.md-content ol {
+.md-content ul {
   margin: 0 0 8px;
   padding-left: 18px;
 }
@@ -1753,21 +1740,14 @@ button {
   gap: 4px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.92);
+  background: var(--route-col, #18a96b);
   backdrop-filter: blur(6px);
   border: 1.5px solid var(--route-col, #18a96b);
-  color: var(--route-col, #18a96b);
+  color: #ffffff;
   font-size: 10px;
   font-weight: 700;
   white-space: nowrap;
-  box-shadow: 0 3px 12px rgba(43, 35, 28, 0.1), 0 0 10px color-mix(in srgb, var(--route-col, #18a96b) 35%, transparent);
   transition: transform 0.14s ease, box-shadow 0.14s ease;
-  z-index: 8;
-}
-
-.route-pill.active {
-  background: var(--route-col, #18a96b);
-  color: #ffffff;
   box-shadow: 0 4px 16px color-mix(in srgb, var(--route-col, #18a96b) 48%, transparent);
   z-index: 14;
 }
@@ -1886,7 +1866,7 @@ button {
 }
 
 .emp-bubble.working {
-  border-color: #0ea5e9;
+  border-color: var(--sky);
   border-width: 1.5px;
   animation: studio-pulse-ring 1.6s ease-in-out infinite;
 }

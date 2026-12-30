@@ -437,7 +437,7 @@ function renderComposerModelPopover(snap, seat) {
   `
 }
 
-export function renderComposerAttachmentsMarkup(attachments, targetKey) {
+export function renderComposerAttachmentsMarkup(attachments) {
   if (!attachments || attachments.length === 0) return ''
   return attachments
     .map(
@@ -445,7 +445,7 @@ export function renderComposerAttachmentsMarkup(attachments, targetKey) {
       <div class="att-thumb${att.uploading ? ' uploading' : ''}" title="${esc(att.name || '图片附件')}">
         <img src="${esc(att.previewUrl)}" alt="${esc(att.name || 'image')}" />
         <span class="att-thumb-badge">${att.uploading ? '保存中…' : esc(att.name || '图片')}</span>
-        <button type="button" class="att-remove" data-rm-att-target="${esc(targetKey)}" data-rm-att-idx="${idx}" title="移除图片">×</button>
+        <button type="button" class="att-remove" data-rm-att-idx="${idx}" title="移除图片">×</button>
       </div>
     `
     )
@@ -546,13 +546,11 @@ function renderUnifiedSeatPillRow(snap, selected, compact) {
           const dotCol =
             ls.liveStatus === 'replied'
               ? '#229662'
-              : ls.liveStatus === 'working'
-                ? '#0ea5e9'
-                : ls.liveStatus === 'approval'
-                  ? '#d98824'
-                  : isHr
-                    ? '#229662'
-                    : '#b5a898'
+              : ls.liveStatus === 'approval'
+                ? '#d98824'
+                : isHr
+                  ? '#229662'
+                  : '#b5a898'
           return `
             <button
               type="button"
@@ -655,9 +653,7 @@ export function renderSeatWorking(ls) {
 }
 
 export function renderMeetingWorkingMarkup(snap, compact = false) {
-  const working = (snap.liveSeats ?? []).filter((s) => s.liveStatus === 'working')
-  if (working.length === 0) return ''
-  return renderWorkingStrip(working, compact)
+  return renderWorkingStrip(snap.liveSeats ?? [], compact)
 }
 
 export const MEETING_DEFAULT_LIMIT = 10
@@ -739,7 +735,7 @@ export function renderMeetingFeedMarkup(snap, ui, compact = false) {
         const icon = m.kind === 'handoff' ? '🔀' : '🎉'
         return `
           <div class="meeting-event-strip" data-meeting-message="${esc(m.id)}">
-            <span class="meeting-event-icon">${icon}</span>
+            <span>${icon}</span>
             <span class="meeting-event-text">${esc(m.content)}</span>
             <time class="meeting-event-time">${esc(formatMsgTime(m.createdAt))}</time>
           </div>
@@ -991,9 +987,9 @@ export function renderMeetingDock(snap, ui, compact = false) {
             : ''
         }
 
-        <div class="composer-box meeting-composer" data-composer-box="meeting">
+        <div class="composer-box" data-composer-box="meeting">
           <div class="composer-suggest-anchor" id="suggest-anchor-meeting"></div>
-          <div class="composer-attachments" id="att-tray-meeting">${renderComposerAttachmentsMarkup(ui.meetingAttachments, 'meeting')}</div>
+          <div class="composer-attachments" id="att-tray-meeting">${renderComposerAttachmentsMarkup(ui.meetingAttachments)}</div>
           <input type="file" id="file-picker-meeting" accept="image/*" multiple style="display:none" />
           <textarea
             class="composer-textarea"
@@ -1051,7 +1047,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
           ? `
         <div class="composer-box" data-composer-box="hr">
           <div class="composer-suggest-anchor" id="suggest-anchor-hr"></div>
-          <div class="composer-attachments" id="att-tray-hr">${renderComposerAttachmentsMarkup(ui.hrAttachments, 'hr')}</div>
+          <div class="composer-attachments" id="att-tray-hr">${renderComposerAttachmentsMarkup(ui.hrAttachments)}</div>
           <input type="file" id="file-picker-hr" accept="image/*" multiple style="display:none" />
           <textarea
             class="composer-textarea"
@@ -1096,7 +1092,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
           : `
         <div class="composer-box" data-composer-box="dock">
           <div class="composer-suggest-anchor" id="suggest-anchor-dock"></div>
-          <div class="composer-attachments" id="att-tray-dock">${renderComposerAttachmentsMarkup(ui.dockAttachments, 'dock')}</div>
+          <div class="composer-attachments" id="att-tray-dock">${renderComposerAttachmentsMarkup(ui.dockAttachments)}</div>
           <input type="file" id="file-picker-dock" accept="image/*" multiple style="display:none" />
           <textarea
             class="composer-textarea"
@@ -1312,7 +1308,7 @@ export function renderBottomWorkspace(snap, selected, ui) {
     return `
       <div class="bottom-workspace">
         ${leftCubiclesHtml}
-        <div class="surface-card team-overview-card" style="padding:13px 14px;gap:10px;">
+        <div class="surface-card" style="padding:13px 14px;gap:10px;">
           <div class="card-title">
             <span>团队状态总览</span>
             <span class="gh-badge">点员工进入单人设置</span>
@@ -1859,7 +1855,7 @@ export function renderAnswerModal(snap, seatId, ui) {
         <div class="modal-composer-foot">
           <div class="composer-box" data-composer-box="followup" style="padding:8px 10px 7px;">
             <div class="composer-suggest-anchor" id="suggest-anchor-followup"></div>
-            <div class="composer-attachments" id="att-tray-followup">${renderComposerAttachmentsMarkup(ui.followupAttachments, 'followup')}</div>
+            <div class="composer-attachments" id="att-tray-followup">${renderComposerAttachmentsMarkup(ui.followupAttachments)}</div>
             <input type="file" id="file-picker-followup" accept="image/*" multiple style="display:none" />
             <textarea
               class="composer-textarea"

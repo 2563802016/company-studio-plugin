@@ -175,12 +175,11 @@ function ensureBusinessDepartmentSlot(
   departments: Department[],
   seats: readonly EmployeeSeat[],
   deptRef?: string
-): { department: Department; seatIndex: number; createdDept: boolean } {
+): { department: Department; seatIndex: number } {
   let dept = findDepartmentByRef(
     departments.filter((d) => !d.locked),
     deptRef
   )
-  let createdDept = false
 
   if (!dept) {
     const cleanName = (deptRef || '').trim()
@@ -195,7 +194,6 @@ function ensureBusinessDepartmentSlot(
         capacity: 2
       }
       departments.push(dept)
-      createdDept = true
     } else {
       dept = departments.find((d) => !d.locked)
       if (!dept) {
@@ -209,7 +207,6 @@ function ensureBusinessDepartmentSlot(
           capacity: 2
         }
         departments.push(dept)
-        createdDept = true
       }
     }
   }
@@ -243,10 +240,9 @@ function ensureBusinessDepartmentSlot(
     departments.push(overflow)
     dept = overflow
     freeIdx = 0
-    createdDept = true
   }
 
-  return { department: dept, seatIndex: freeIdx, createdDept }
+  return { department: dept, seatIndex: freeIdx }
 }
 
 async function applySkillBundle(

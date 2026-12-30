@@ -45,7 +45,6 @@ window.addEventListener('unhandledrejection', (event) => {
   if (event.reason === staleScope) event.preventDefault()
 })
 let sceneCtrl = null
-let sceneMountId = null
 let dragSeatId = null
 let lastStructureSig = ''
 let lastMeetingFeedSig = ''
@@ -165,7 +164,6 @@ const createUiState = () => ({
     trigger: '@',
     startIdx: 0,
     endIdx: 0,
-    query: '',
     items: [],
     activeIdx: 0,
     loading: false,
@@ -197,7 +195,6 @@ const createUiState = () => ({
   wfPickId: '',
   wfChainIds: [],
   equipSeatId: '',
-  skillQuery: '',
   skillCatalog: [],
   hireDeptId: 'growth',
   hireName: '',
@@ -251,8 +248,8 @@ async function switchLocalScope(scopeKey) {
     snapshot = await req('studio.snapshot')
     syncDefaults(snapshot)
     renderDynamic()
-    void loadSkills('')
-  } catch (err) {
+    void loadSkills()
+  } catch {
     if (epoch !== scopeEpoch) return
     boundScopeKey = null
     rootEl.textContent = '加载工作区失败，请重新打开侧边栏。'
@@ -358,9 +355,9 @@ function syncDefaults(snap) {
   }
 }
 
-async function loadSkills(query = '') {
+async function loadSkills() {
   try {
-    const res = await req('studio.searchSkills', { query })
+    const res = await req('studio.searchSkills', { query: '' })
     ui.skillCatalog = res.skills ?? []
   } catch {
     ui.skillCatalog = []
@@ -371,7 +368,6 @@ function destroyScene() {
   if (sceneCtrl) {
     sceneCtrl.dispose()
     sceneCtrl = null
-    sceneMountId = null
   }
 }
 
@@ -466,10 +462,10 @@ async function openAnswerModalFor(seatId, subtaskDispatchId = null) {
   }
 }
 
-function mountOrUpdateScene(containerId, compact) {
-  const vp = document.getElementById(containerId)
+function mountOrUpdateScene(compact) {
+  const vp = document.getElementById('office-viewport')
   if (!vp || !snapshot) return
-  if (!sceneCtrl || sceneMountId !== containerId || sceneCtrl.vp !== vp) {
+  if (!sceneCtrl || sceneCtrl.vp !== vp) {
     destroyScene()
     sceneCtrl = new IsometricOfficeController(vp, {
       onSelectSeat: (seatId, opts) => {
@@ -497,7 +493,6 @@ function mountOrUpdateScene(containerId, compact) {
         renderDynamic()
       }
     })
-    sceneMountId = containerId
   }
   sceneCtrl.update(snapshot.state.departments, snapshot.liveSeats, ui.selectedSeatId, snapshot.activeHandoffs || [])
   if (compact && sceneCtrl.camState.targetZoom === 1) {
@@ -635,7 +630,7 @@ function ensureShell() {
 }
 
 function bindLiveStripActions(selected) {
-  rootEl.querySelectorAll('[data-watch-seat], [data-watch-subtask]').forEach((btn) => {
+  rootEl.querySelectorAll('[data-watch-seat]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation()
       void openAnswerModalFor(btn.dataset.watchSeat, btn.dataset.watchSubtask || null)
@@ -768,13 +763,11 @@ function applySurgicalLiveUpdate() {
       const dotCol =
         ls.liveStatus === 'replied'
           ? '#229662'
-          : ls.liveStatus === 'working'
-            ? '#0ea5e9'
-            : ls.liveStatus === 'approval'
-              ? '#d98824'
-              : isHr
-                ? '#229662'
-                : '#b5a898'
+          : ls.liveStatus === 'approval'
+            ? '#d98824'
+            : isHr
+              ? '#229662'
+              : '#b5a898'
       ind.innerHTML =
         ls.liveStatus === 'working'
           ? renderSeatWorking(ls)
@@ -843,7 +836,7 @@ function renderDynamic() {
     if (menuSlot) {
       menuSlot.innerHTML = renderEmptyDeskMenu(snap, ui.emptyDeskMenu)
     }
-    mountOrUpdateScene('office-viewport', compact)
+    mountOrUpdateScene(compact)
   }
 
   // 4. Main content below stage
@@ -2274,7 +2267,7 @@ function autoResizeTextarea(ta, minH = 44) {
 function renderAttachmentTrayInPlace(targetKey) {
   const tray = document.getElementById(`att-tray-${targetKey}`)
   if (!tray) return
-  tray.innerHTML = renderComposerAttachmentsMarkup(getComposerAttachments(targetKey), targetKey)
+  tray.innerHTML = renderComposerAttachmentsMarkup(getComposerAttachments(targetKey))
   tray.querySelectorAll('[data-rm-att-idx]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation()
@@ -2655,7 +2648,6 @@ function updateSuggestFromTextarea(targetKey, ta, seatId) {
   ui.suggest.trigger = hit.trigger
   ui.suggest.startIdx = hit.startIdx
   ui.suggest.endIdx = hit.endIdx
-  ui.suggest.query = hit.query
   ui.suggest.activeIdx = 0
 
   if (hit.trigger === '/') {
@@ -3728,7 +3720,7 @@ async function boot() {
     }
     syncDefaults(snapshot)
     renderDynamic()
-    void loadSkills('')
+    void loadSkills()
   } catch (err) {
     rootEl.innerHTML = `<div class="studio-shell"><div class="toast-bar error">加载失败：${esc(err instanceof Error ? err.message : String(err))}</div></div>`
   }

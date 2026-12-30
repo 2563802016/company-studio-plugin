@@ -228,7 +228,6 @@ type TranscribeModule = {
 }
 
 type CachedSttEngine = {
-  modelPath: string
   modelLabel: string
   model: { dispose: () => void }
   session: {
@@ -452,7 +451,6 @@ if ($r4 -ne 0) { [Console]::Error.WriteLine("MCI_SAVE_$r4"); exit 5 }
 `
 
 type ActiveRecording = {
-  id: string
   proc: ChildProcess
   wavPath: string
   startedAt: number
@@ -484,7 +482,6 @@ export class StudioVoiceManager {
       const threads = Math.max(2, Math.min(6, Math.floor((os.cpus()?.length || 4) / 2)))
       const session = model.createSession({ nThreads: threads })
       const engine: CachedSttEngine = {
-        modelPath: modelInfo.modelPath,
         modelLabel: modelInfo.modelLabel,
         model,
         session
@@ -570,7 +567,6 @@ export class StudioVoiceManager {
             void this.stopRecording(true)
           }, 120_000)
           this.active = {
-            id,
             proc,
             wavPath,
             startedAt: Date.now(),

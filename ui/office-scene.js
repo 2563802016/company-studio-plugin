@@ -156,7 +156,7 @@ function computeLayout(departments) {
     zCursor += row.rowD + gapZ
   })
 
-  return { roomW, roomD, totalD, rowCount: rowMeta.length, zFront: roomD / 2 - 2.35, cubicles }
+  return { roomW, roomD, rowCount: rowMeta.length, zFront: roomD / 2 - 2.35, cubicles }
 }
 
 function buildWorld(parent, metrics) {
@@ -635,14 +635,11 @@ function buildEmployeeSeat(opts) {
 
   const phase = (seat.id.split('').reduce((sum, ch) => sum + ch.charCodeAt(0), 0) % 628) / 100
   animatedRigs.push({
-    seatId: seat.id,
     status: liveStatus,
-    charRoot,
     headGroup,
     handL,
     handR,
     screenMat,
-    orbMat,
     statusRing,
     phase
   })
@@ -731,7 +728,6 @@ export class IsometricOfficeController {
     this.frustumH = BASE_FRUSTUM_H
     this.camState = { theta: 0.46, targetTheta: 0.46, phi: 0.98, targetPhi: 0.98, zoom: 1, targetZoom: 1 }
     this.routeCurves = []
-    this.flowPulses = []
     this.routeAnchors = []
     this.flight = null
     this.flightIdx = 0
@@ -911,7 +907,7 @@ export class IsometricOfficeController {
       // Living luminous SVG comet dots gliding smoothly along overhead highlight arcs
       if (this.flowComets && this.flowComets.length > 0) {
         for (const c of this.flowComets) {
-          const u = (t * (c.isRelated ? 0.42 : 0.26) + c.offset) % 1
+          const u = (t * 0.42 + c.offset) % 1
           const inv = 1 - u
           const px = inv * inv * c.x1 + 2 * inv * u * c.cx + u * u * c.x2
           const py = inv * inv * c.y1 + 2 * inv * u * c.cy + u * u * c.y2
@@ -998,7 +994,6 @@ export class IsometricOfficeController {
     this.emptyAnchors = []
     this.roomAnchors = []
     this.routeCurves = []
-    this.flowPulses = []
     this.routeAnchors = []
 
     const seatPosById = new Map()
@@ -1013,8 +1008,6 @@ export class IsometricOfficeController {
           seatPosById.set(match.seat.id, {
             x: pos.x,
             z: pos.z,
-            cz: cub.cz,
-            deptId: cub.dept.id,
             name: match.seat.name
           })
           buildEmployeeSeat({
@@ -1064,8 +1057,6 @@ export class IsometricOfficeController {
         toName: b.name,
         policy: ho.policy || 'auto_handoff',
         colorHex: '#' + col.toString(16).padStart(6, '0'),
-        isOutgoingSelected: true,
-        isRelated: true,
         fromWorld: p1,
         toWorld: p2
       })
@@ -1118,7 +1109,7 @@ export class IsometricOfficeController {
         b.top
       ]),
       empties.map((e) => [e.dept.id, e.seatIndex, e.left, e.top]),
-      routes.map((rt) => [rt.fromId, rt.toId, rt.fromName, rt.toName, rt.policy, rt.isRelated, rt.x1, rt.y1, rt.x2, rt.y2]),
+      routes.map((rt) => [rt.fromId, rt.toId, rt.fromName, rt.toName, rt.policy, rt.x1, rt.y1, rt.x2, rt.y2]),
       this.selectedSeatId
     ])
     if (sig === this.lastSig) return
@@ -1127,14 +1118,13 @@ export class IsometricOfficeController {
     this.overlay.innerHTML = ''
     this._renderOverheadFlowSvg(w, h, routes, compact)
 
-    // Floating spotlight route label ONLY at the top apex of the selected employee's outgoing arc
+    // Show a label above each active handoff in the full hall.
     if (!compact) {
       for (const rt of routes) {
-        if (!rt.isOutgoingSelected) continue
         const badge = document.createElement('button')
         badge.type = 'button'
         badge.setAttribute('data-office-ui', '1')
-        badge.className = 'route-pill active'
+        badge.className = 'route-pill'
         badge.style.left = `${rt.peakX}px`
         badge.style.top = `${Math.max(14, rt.peakY - 24)}px`
         badge.style.setProperty('--route-col', rt.colorHex)
@@ -1186,13 +1176,11 @@ export class IsometricOfficeController {
       const dot =
         ls.liveStatus === 'replied'
           ? '#229662'
-          : ls.liveStatus === 'working'
-            ? '#0ea5e9'
-            : ls.liveStatus === 'approval'
-              ? '#d98824'
-              : ls.liveStatus === 'meta'
-                ? '#34d399'
-                : '#b5a898'
+          : ls.liveStatus === 'approval'
+            ? '#d98824'
+            : ls.liveStatus === 'meta'
+              ? '#34d399'
+              : '#b5a898'
       const indicator =
         ls.liveStatus === 'working'
           ? '<span class="spin-ring" style="width:9px;height:9px;border-width:1.6px;"></span>'
@@ -1254,12 +1242,9 @@ export class IsometricOfficeController {
       return el
     }
 
-    // Draw non-selected routes first, then highlighted/selected routes on top!
-    const sorted = [...routes].sort((a, b) => Number(a.isRelated) - Number(b.isRelated))
-    for (const rt of sorted) {
-      const { x1, y1, cx, cy, x2, y2, colorHex, isRelated } = rt
+    for (const { x1, y1, cx, cy, x2, y2, colorHex } of routes) {
       const d = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`
-      const g = mk('g', { opacity: isRelated ? '1' : '0.72' })
+      const g = mk('g', {})
 
       // 1. Wide luminous outer bloom glow
       g.appendChild(
@@ -1267,9 +1252,9 @@ export class IsometricOfficeController {
           d,
           fill: 'none',
           stroke: colorHex,
-          'stroke-width': isRelated ? (compact ? '6.5' : '9') : (compact ? '4.5' : '6'),
+          'stroke-width': compact ? '6.5' : '9',
           'stroke-linecap': 'round',
-          opacity: isRelated ? '0.32' : '0.18',
+          opacity: '0.32',
           filter: 'url(#studio-arc-glow)'
         })
       )
@@ -1280,7 +1265,7 @@ export class IsometricOfficeController {
           d,
           fill: 'none',
           stroke: colorHex,
-          'stroke-width': isRelated ? (compact ? '2.8' : '3.6') : (compact ? '2' : '2.5'),
+          'stroke-width': compact ? '2.8' : '3.6',
           'stroke-linecap': 'round'
         })
       )
@@ -1291,15 +1276,15 @@ export class IsometricOfficeController {
           d,
           fill: 'none',
           stroke: '#ffffff',
-          'stroke-width': isRelated ? '1.3' : '0.9',
+          'stroke-width': '1.3',
           'stroke-linecap': 'round',
-          opacity: isRelated ? '0.92' : '0.68'
+          opacity: '0.92'
         })
       )
 
       // 4. Overhead glowing anchor dots on start & end heads
-      g.appendChild(mk('circle', { cx: x1, cy: y1, r: isRelated ? '4.2' : '3.2', fill: colorHex, opacity: '0.45' }))
-      g.appendChild(mk('circle', { cx: x1, cy: y1, r: isRelated ? '2.4' : '1.8', fill: '#ffffff', stroke: colorHex, 'stroke-width': '1.2' }))
+      g.appendChild(mk('circle', { cx: x1, cy: y1, r: '4.2', fill: colorHex, opacity: '0.45' }))
+      g.appendChild(mk('circle', { cx: x1, cy: y1, r: '2.4', fill: '#ffffff', stroke: colorHex, 'stroke-width': '1.2' }))
 
       // 5. Crisp glowing directional arrowheads along the overhead arc (midpoint + landing tip!)
       const drawArrowAt = (u, size) => {
@@ -1318,33 +1303,32 @@ export class IsometricOfficeController {
             'stroke-width': '1.1',
             'stroke-linejoin': 'round',
             transform: `translate(${px.toFixed(1)} ${py.toFixed(1)}) rotate(${ang.toFixed(1)})`,
-            filter: isRelated ? 'url(#studio-arc-glow)' : ''
+            filter: 'url(#studio-arc-glow)'
           })
         )
       }
-      drawArrowAt(0.5, isRelated ? (compact ? 6.5 : 8.5) : (compact ? 5.2 : 6.8))
-      drawArrowAt(0.94, isRelated ? (compact ? 7 : 9.2) : (compact ? 5.8 : 7.4))
+      drawArrowAt(0.5, compact ? 6.5 : 8.5)
+      drawArrowAt(0.94, compact ? 7 : 9.2)
 
       // 6. Animated glowing comet beads gliding smoothly from upstream -> downstream
-      const offsets = isRelated ? [0, 0.5] : [0.25]
-      for (const offset of offsets) {
+      for (const offset of [0, 0.5]) {
         const outer = mk('circle', {
           cx: x1,
           cy: y1,
-          r: isRelated ? '6.2' : '4.4',
+          r: '6.2',
           fill: colorHex,
-          opacity: isRelated ? '0.52' : '0.32',
+          opacity: '0.52',
           filter: 'url(#studio-arc-glow)'
         })
         const inner = mk('circle', {
           cx: x1,
           cy: y1,
-          r: isRelated ? '2.7' : '2',
+          r: '2.7',
           fill: '#ffffff'
         })
         g.appendChild(outer)
         g.appendChild(inner)
-        this.flowComets.push({ outer, inner, x1, y1, cx, cy, x2, y2, offset, isRelated })
+        this.flowComets.push({ outer, inner, x1, y1, cx, cy, x2, y2, offset })
       }
 
       this.flowSvg.appendChild(g)

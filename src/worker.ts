@@ -746,9 +746,9 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
 
   const autoLinkOfficialBots = async (
     scopeKey: string, state: CompanyState
-  ): Promise<{ state: CompanyState; changed: boolean; linked: string[] }> => {
+  ): Promise<{ state: CompanyState; linked: string[] }> => {
     if (cachedBots.length === 0) {
-      return { state, changed: false, linked: [] }
+      return { state, linked: [] }
     }
     const { employeesRoot } = await readSettings()
     const usedBotIds = new Set(
@@ -847,9 +847,9 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       nextSeats.push(promotedSeat)
     }
 
-    if (!changed) return { state, changed: false, linked }
+    if (!changed) return { state, linked }
     const saved = await saveState(scopeKey, { ...state, seats: nextSeats })
-    return { state: saved, changed: true, linked }
+    return { state: saved, linked }
   }
 
   async function syncCompany(scopeKey: string) {
@@ -1325,10 +1325,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     return inflightCliRefresh
   }
 
-  async function hydrateSeatsWithRealModels(scopeKey: string, state: CompanyState): Promise<CompanyState> {
-    if (!cachedCatalog.some((a) => a.models.length > 0) || state.seats.length === 0) {
-      return state
-    }
+  async function hydrateSeatsWithRealModels(scopeKey: string, state: CompanyState): Promise<void> {
+    if (!cachedCatalog.some((a) => a.models.length > 0) || state.seats.length === 0) return
     let changed = false
     const nextSeats = state.seats.map((seat) => {
       if (seat.model) {
@@ -1341,10 +1339,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       }
       return seat
     })
-    if (!changed) {
-      return state
-    }
-    return saveState(scopeKey, { ...state, seats: nextSeats })
+    if (changed) await saveState(scopeKey, { ...state, seats: nextSeats })
   }
 
   async function updateStatusBar(
