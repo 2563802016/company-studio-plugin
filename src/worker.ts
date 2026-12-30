@@ -59,6 +59,7 @@ import {
   readAgentSessionOutput,
   resolveOrcaExecutable,
   sendToExistingSession,
+  stopOrchestrationWorker,
   setCliLogger,
   setOfficialBotModel,
   toOrcaSessionHandle,
@@ -101,6 +102,26 @@ let activeVoiceManager: StudioVoiceManager | null = null
 
 const FIXED_HR_DEPT_ID = 'fixed_hr_room'
 const FIXED_HR_SEAT_ID = 'fixed_hr_seat'
+
+// Keep worker and standalone panel previews identical, including legacy flattened replies.
+export function stripMarkdownForPreview(raw: string | null | undefined, maxLen = 260) {
+  const text = String(raw ?? '')
+    .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:^[ \t]*\1[ \t]*\r?$|(?![\s\S]))/gm,
+      (_, marker, code: string) => code.length > 100 ? ' [代码片段] ' : code)
+    .replace(/`{3,}\w*|~{3,}\w*/g, ' ')
+    .replace(/!?\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, '$1')
+    .replace(/(^|\s)(?:>\s*)+/g, '$1')
+    .replace(/(^|\s)#{1,6}(?=\s)|#{2,}/g, ' ')
+    .replace(/^\s*(?:[-*+•]|\d+[.)])\s+/gm, '')
+    .replace(/\|+|:?-{3,}:?/g, ' ')
+    .replace(/[*`]+|_{2,}|~~/g, '')
+    .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1$2')
+    .replace(/\s+/g, ' ').trim()
+  if (maxLen <= 0) return ''
+  if (text.length <= maxLen) return text
+  const chars = Array.from(text.slice(0, maxLen * 2 + 1))
+  return chars.length > maxLen ? chars.slice(0, maxLen - 1).join('').trimEnd() + '…' : text
+}
 
 function isSilentBotReply(text: string | null | undefined): boolean {
   const t = String(text ?? '').trim()
@@ -567,6 +588,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   fetchOfficialBotChatBySessionId?: typeof fetchOfficialBotChatBySessionId
   readAgentSessionOutput?: typeof readAgentSessionOutput
   fetchOrchestrationWorkers?: typeof fetchOrchestrationWorkers
+  stopOrchestrationWorker?: typeof stopOrchestrationWorker
   fetchBotWorkList?: typeof fetchBotWorkList
   readWorkerSubtaskOutput?: typeof readWorkerSubtaskOutput
 }) {
@@ -680,6 +702,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     rt.sessionId = null
     rt.sessionCreatedAt = null
     rt.pendingAutoHandoffOverride = null
+    rt.stopRequested = false
     rt.activeHandoffFromSeatId = null
     return hadSession
   }
@@ -899,7 +922,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         const output = await readSubtask(st).catch(() => null)
         if (!output?.ok) continue
         const latest = output.turns.filter((t) => t.role !== 'user').at(-1)?.text || output.text
-        const note = latest.replace(/\s+/g, ' ').trim().slice(0, 110)
+        const note = stripMarkdownForPreview(latest, 110)
         if (note && note !== subtaskActivityByDispatch.get(st.dispatchId)) {
           subtaskActivityByDispatch.set(st.dispatchId, note)
           st.activityText = note
@@ -925,7 +948,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       if (session?.state === 'working') {
         anyBusy = true
         const live = await sessions.readAgentSessionOutput?.(id)
-        const note = live?.ok && live.text?.replace(/\s+/g, ' ').trim().slice(0, 110)
+        const note = live?.ok && stripMarkdownForPreview(live.text, 110)
         if (note && note !== activeTaskNoteBySeat.get(key)) {
           activeTaskNoteBySeat.set(key, note)
           changed = true
@@ -986,6 +1009,9 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       addedCount++
       if (seatSubtasks.length || resolveActiveSubtasksForScope(scopeKey).has(seat.id)) continue
       awaitingParentUntil.delete(uuid)
+      // A queued stop may generate both a final result and a later acknowledgement.
+      // Neither may hand off work. Only a fresh dispatch re-enables this seat in this project.
+      if (rt.stopRequested) continue
       const queuedTargetIds = new Set<string>()
       if (seat.pendingAutoHandoffOverride !== false) {
         for (const reqHandoff of parsedHandoff.handoffs) {
@@ -1220,6 +1246,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
               if (other.seatRules) delete other.seatRules[id]
             } else {
               rt.sessionId = null
+              rt.stopRequested = false
               rt.pendingAutoHandoffOverride = null
             }
           }
@@ -1458,8 +1485,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         workspacePath: extractWorktreePath(w?.worktreeId, cachedWorktrees),
         workspaceName: item?.workspace || scope.meta.workspaceName,
         startedAt: item?.startedAt ?? w?.createdAt ?? null,
-        activityText: item?.progressNote?.trim() || subtaskActivityByDispatch.get(dispatchId) ||
-          session?.lastAssistantMessage?.trim().split(/\r?\n/)[0].slice(0, 110) || null
+        activityText: stripMarkdownForPreview(item?.progressNote?.trim() || subtaskActivityByDispatch.get(dispatchId) ||
+          session?.lastAssistantMessage, 110) || null
       }
       const rows = result.get(seatId) ?? []
       rows.push(st)
@@ -1643,10 +1670,10 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         department: dept,
         liveStatus,
         liveBubbleText,
-        liveActivityText,
+        liveActivityText: stripMarkdownForPreview(liveActivityText, 180) || null,
         activeSubtasks, activeSubtaskCount: activeSubtasks.length,
         modelDisplayLabel: formatModelDisplay(cachedCatalog, effectiveSeat),
-        lastOutputPreview: fullReply ? fullReply.replace(/\s+/g, ' ').slice(0, 260) : null,
+        lastOutputPreview: fullReply ? stripMarkdownForPreview(fullReply) : null,
         lastOutputFull: fullReply,
         activeRuleCount: (effectiveSeat.rules ?? []).filter((r) => r.enabled).length,
         installedSkills,
@@ -1887,7 +1914,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     const homeDir = resolveSeatHomeDir(seat, employeesRoot)
     const scope = company.scopes[scopeKey]
     const scopeMeta = scope.meta
-    const existing = scope.seatRuntime[seat.id]?.sessionId
+    const runtime = scope.seatRuntime[seat.id]
+    const existing = runtime?.sessionId
     if (existing && !canUseSessionForScope(existing, scopeKey, seat.id)) {
       return { delivered: false, detail: '已阻止跨项目会话复用' }
     }
@@ -1962,7 +1990,17 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       preserveExistingSoul: seat.bindingKind === 'orca-bot'
     })
 
-    async function recordDelivery(raw: string | null | undefined, detail: string): Promise<DispatchOutcome> {
+    const parentBusy = findSessionForScopedSeat(scopeKey, seat.id, runtime)?.state === 'working' ||
+      (optimisticWorkingUntil.get(runtimeKey(scopeKey, seat.id)) ?? 0) > Date.now()
+    const steerNow = Boolean(!opts?.newSession && existing && parentBusy)
+    const activeSubtasks = opts?.newSession ? [] : resolveActiveSubtasksForScope(scopeKey).get(seat.id) ?? []
+    if (activeSubtasks.length) {
+      const tasks = activeSubtasks.map((st) => `- ${st.dispatchId}：${stripMarkdownForPreview(st.title, 120)}`)
+      fullPrompt += `\n\n当前项目正在运行的子任务：\n${tasks.join('\n')}\n` +
+        '如果老板的新指令要求暂停、终止或变更方向，请立即按要求处理，或调用 orca orchestration worker-stop --environment local --dispatch <id> 停止对应子任务。'
+    }
+
+    async function recordDelivery(raw: string | null | undefined, detail: string, steered = false): Promise<DispatchOutcome> {
       const sessionId = toOrcaSessionHandle(raw)
       if (!sessionId || !canUseSessionForScope(sessionId, scopeKey, seat.id) ||
           (opts?.newSession && normalizeSessionUuid(existing) === normalizeSessionUuid(sessionId))) {
@@ -1974,7 +2012,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       const rt = scope.seatRuntime[seat.id] ?? runtimeOf(seat)
       scope.seatRuntime[seat.id] = { ...rt, sessionId, hasUnreadReply: false,
         sessionCreatedAt: existing === sessionId ? rt.sessionCreatedAt ?? now : now,
-        lastDispatchedAt: now, pendingAutoHandoffOverride: opts?.autoHandoff ?? null,
+        lastDispatchedAt: now, stopRequested: false, pendingAutoHandoffOverride: opts?.autoHandoff ?? null,
         activeHandoffFromSeatId: opts?.handoffFromSeatId ?? null }
       if (seat.locked || seat.roleId === 'hr') company.lastHrDispatchScopeKey = scopeKey
       scope.updatedAt = company.updatedAt = now
@@ -1985,22 +2023,23 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       await persist()
       if (seat.bindingKind === 'orca-bot') recentDispatchUntil = now + 90000
       ensureWorkingPoll(90000)
-      return { delivered: true, sessionId, detail }
+      if (steered) detail = `已实时插话发给「${seat.name}」（正在执行的任务将即时接收你的新指令）`
+      return { delivered: true, sessionId, detail, steered }
     }
 
     if (seat.bindingKind === 'orca-bot') {
       const result = await (sessions.dispatchToOfficialBotScoped ?? dispatchToOfficialBotScoped)({
         botName: seat.botName!, botFolderWorkspaceId: folder!, existingSessionId: existing,
-        subject: taskTitle, body: fullPrompt, newChat: opts?.newSession === true,
+        subject: taskTitle, body: fullPrompt, newChat: opts?.newSession === true, steerNow,
         agent: seat.agent, model: seat.model, effort: seat.effort,
         launchFn: sessions.launchStudioChatViaCli, sendFn: sessions.sendToExistingSession
       })
-      return result.delivered ? recordDelivery(result.sessionId, result.detail) : result
+      return result.delivered ? recordDelivery(result.sessionId, result.detail, result.steered) : result
     }
 
     if (!opts?.newSession && existing) {
-      const sendRes = await sessions.sendToExistingSession(existing, fullPrompt)
-      if (sendRes.delivered) return recordDelivery(existing, `已将任务发给 ${seat.name} 的项目专属会话`)
+      const sendRes = await sessions.sendToExistingSession(existing, fullPrompt, steerNow ? { now: true } : undefined)
+      if (sendRes.delivered) return recordDelivery(existing, `已将任务发给 ${seat.name} 的项目专属会话`, sendRes.steered)
     }
     const target = resolvedTarget
 
@@ -2038,7 +2077,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   // Dispatch calls on different projects run concurrently, with writes ordered per project.
   const scopedRequests = new Set([
     'dispatchTask', 'meetingSend', 'meetingForward', 'meetingMarkRead', 'meetingSyncReports',
-    'markReplyRead', 'handoffOutput', 'readEmployeeOutput', 'readSubtaskOutput', 'openEmployeeChat', 'createRun',
+    'stopSubtask', 'stopEmployeeWork', 'markReplyRead', 'handoffOutput', 'readEmployeeOutput', 'readSubtaskOutput', 'openEmployeeChat', 'createRun',
     'advanceStep', 'searchWorkspaceFiles', 'saveAttachment', 'readEmployeeMemory',
     'resetScopeSessions'
   ])
@@ -2530,7 +2569,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       snapshot,
       outcome,
       candidates: [],
-      message: outcome.delivered
+      message: outcome.steered ? outcome.detail : outcome.delivered
         ? '已交给安人事处理（后台执行中，招人/建隔间/装技能将自动同步到办公室）'
         : `委派提示：${outcome.detail}`
     }
@@ -2687,7 +2726,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       content: prompt,
       quoteMessageId: quote?.id ?? null,
       quoteAuthorName: quote?.authorName ?? null,
-      quotePreview: quote?.content?.slice(0, 240) ?? null,
+      quotePreview: quote?.content ? stripMarkdownForPreview(quote.content, 240) : null,
       attachments: attachments.map((a: ComposerAttachment) => ({ name: a.name, absPath: a.absPath })),
       unread: false,
       decisionState: 'replied',
@@ -2710,6 +2749,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       }
     }
     await saveState(scopeKey, next)
+    const steeredNames: string[] = []
     const deliveredSeatIds: string[] = []
     const failedSeatIds: string[] = []
     for (const seat of targets) {
@@ -2730,6 +2770,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
           attachments
         }
       )
+      if (outcome.steered) steeredNames.push(seat.name)
       if (outcome.delivered) deliveredSeatIds.push(seat.id)
       else failedSeatIds.push(seat.id)
     }
@@ -2742,7 +2783,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       delivered: deliveredSeatIds.length > 0,
       detail:
         deliveredSeatIds.length > 0
-          ? `已派发给 ${names}${failedSeatIds.length > 0 ? `（另有 ${failedSeatIds.length} 位派发失败）` : ''}，回复将自动汇入会议室`
+          ? `已派发给 ${names}${steeredNames.length ? `，已实时插话发给「${steeredNames.join('、')}」` : ''}${failedSeatIds.length > 0 ? `（另有 ${failedSeatIds.length} 位派发失败）` : ''}，回复将自动汇入会议室`
           : '派发失败，请检查所选员工的会话或项目工作区状态',
       deliveredSeatIds,
       failedSeatIds,
@@ -2958,6 +2999,106 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     await saveState(scopeKey, withHandoff)
     const snapshot = await broadcastUpdate(true, scopeKey)
     return { outcome, snapshot }
+  })
+
+  async function stopChild(scopeKey: string, seatId: string, st: SubtaskWorkerView) {
+    try {
+      const result = await serialSubtaskCli(async () => {
+        // A concurrent refresh may have replaced the owner while this request was queued.
+        const bot = company.seats.find((s) => s.id === seatId)?.botName
+        if (!workerListAvailable || (bot && unavailableBots.has(bot)) ||
+            !resolveActiveSubtasksForScope(scopeKey).get(seatId)?.some((t) => t.dispatchId === st.dispatchId)) {
+          return { ok: false, detail: '无法确认当前项目的子任务归属，请刷新后重试' }
+        }
+        return (sessions.stopOrchestrationWorker ?? stopOrchestrationWorker)(st.dispatchId)
+      })
+      if (result.ok) subtaskActivityByDispatch.delete(st.dispatchId)
+      return result
+    } catch (err) {
+      return { ok: false, detail: String(err) }
+    }
+  }
+
+  async function logStop(scopeKey: string, seatId: string, content: string) {
+    const now = Date.now()
+    await saveState(scopeKey, appendMeetingMessage(projectState(scopeKey), {
+      id: `meeting_stop_${seatId}_${now}`, kind: 'system', createdAt: now, seatId,
+      authorName: '系统', content, unread: false, decisionState: 'acknowledged'
+    }))
+    return broadcastUpdate(true, scopeKey)
+  }
+
+  handle('studio.stopSubtask', async ({ dispatchId, seatId }, scopeKey) => {
+    await refreshCliData(true)
+    const active = resolveActiveSubtasksForScope(scopeKey)
+    for (const [owner, tasks] of active) {
+      if (seatId != null && owner !== seatId) continue
+      const st = tasks.find((task) => task.dispatchId === dispatchId)
+      if (!st) continue
+      const result = await stopChild(scopeKey, owner, st)
+      if (!result.ok) {
+        return { ok: false, stopped: false, message: `停止子任务失败：${result.detail}`,
+          snapshot: await broadcastUpdate(true, scopeKey) }
+      }
+      const message = `⏹ 老板已终止子任务：${stripMarkdownForPreview(st.title)}`
+      return { ok: true, stopped: true, message, snapshot: await logStop(scopeKey, owner, message) }
+    }
+    return { ok: false, stopped: false, message: '当前项目中未找到该运行中子任务（已按项目隔离策略拦截）',
+      snapshot: await buildSnapshot(false, scopeKey) }
+  })
+
+  handle('studio.stopEmployeeWork', async ({ seatId }, scopeKey) => {
+    await refreshCliData(true)
+    const scope = company.scopes[scopeKey]
+    const seat = company.seats.find((s) => s.id === seatId)
+    const active = resolveActiveSubtasksForScope(scopeKey)
+    if (!seat || !working(scopeKey, seatId, active)) {
+      return { ok: false, stoppedSubtasks: 0, steeredParent: false,
+        message: '当前项目中未找到该员工的运行中任务', snapshot: await buildSnapshot(false, scopeKey) }
+    }
+    const rt = scope.seatRuntime[seatId] ??= runtimeOf({})
+    const key = runtimeKey(scopeKey, seatId)
+    const handle = toOrcaSessionHandle(rt.sessionId)
+    const uuid = normalizeSessionUuid(handle)
+    const parentBusy = findSessionForScopedSeat(scopeKey, seatId, rt)?.state === 'working' ||
+      (optimisticWorkingUntil.get(key) ?? 0) > Date.now()
+    // Persist the handoff veto before waiting on any stop command, even if a child fails.
+    rt.stopRequested = true
+    rt.pendingAutoHandoffOverride = false
+    optimisticWorkingUntil.delete(key)
+    activeTaskNoteBySeat.delete(key)
+    if (uuid && canUseSessionForScope(uuid, scopeKey, seatId)) awaitingParentUntil.delete(uuid)
+    await persist()
+
+    const tasks = active.get(seatId) ?? []
+    let stoppedSubtasks = 0
+    for (const st of tasks) {
+      const result = await stopChild(scopeKey, seatId, st)
+      if (result.ok) stoppedSubtasks++
+    }
+    const scopeName = scope.meta.workspaceName
+    const stopped = stoppedSubtasks ? `并已强停 ${stoppedSubtasks} 个子任务` : ''
+    let steeredParent = false
+    let parentStatus = ''
+    let ok = stoppedSubtasks === tasks.length
+    if (handle && canUseSessionForScope(handle, scopeKey, seatId) && (parentBusy || stoppedSubtasks)) {
+      const stopPrompt = `[${scopeName}] 【老板紧急终止指令】老板已终止本次任务${stopped}。请立刻停止当前执行，不要再修改项目文件、不要启动新子任务、也不要交接给下一棒同事，简短回复确认已终止即可。`
+      try {
+        const result = await sessions.sendToExistingSession(handle, stopPrompt, { now: true })
+        steeredParent = result.delivered && result.steered === true
+        ok = ok && result.delivered
+        parentStatus = !result.delivered ? '主会话停止指令发送失败' :
+          steeredParent ? '已实时通知主会话停止' : '停止指令已排队，等待主会话确认'
+      } catch {
+        ok = false
+        parentStatus = '主会话停止指令发送失败'
+      }
+    }
+    const failed = tasks.length - stoppedSubtasks
+    const confirmed = ok && (!parentStatus || steeredParent)
+    const message = [`⏹ 老板${confirmed ? '已终止' : '请求终止'}「${seat.name}」在「${scopeName}」的当前任务${stopped}`,
+      failed ? `${failed} 个子任务停止失败` : '', parentStatus].filter(Boolean).join('，')
+    return { ok, stoppedSubtasks, steeredParent, message, snapshot: await logStop(scopeKey, seatId, message) }
   })
 
   handle('studio.readSubtaskOutput', async ({ dispatchId, seatId }, scopeKey) => {

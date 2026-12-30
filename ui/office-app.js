@@ -14,7 +14,9 @@ import {
   renderCommandDock,
   renderComposerAttachmentsMarkup,
   renderCubiclesDrawer,
-  renderDockLiveFeedback,
+  employeePlaceholder,
+  renderDockNotifications,
+  renderEmployeeResult,
   renderEmptyDeskMenu,
   renderHandoffToggleMarkup,
   renderHrLiveFeedback,
@@ -48,6 +50,26 @@ let sceneCtrl = null
 let dragSeatId = null
 let lastStructureSig = ''
 let lastMeetingFeedSig = ''
+let lastDockSig = null
+
+function dockSignatures(snap, selected) {
+  const seat = selected?.seat
+  const next = seat?.nextSeatId && snap.liveSeats.find((s) => s.seat.id === seat.nextSeatId)
+  // Keep the full string so edits in the middle of a same-length reply are detected.
+  return {
+    reply: selected?.lastOutputFull || selected?.lastOutputPreview,
+    head: JSON.stringify([snap.scopeKey, seat?.id, seat?.name, seat?.look?.outfitColor,
+      selected?.liveStatus, seat?.hasUnreadReply, next?.seat.name, ui.resultCollapsed]),
+    alerts: JSON.stringify(snap.liveSeats.flatMap((s) => {
+      if (s.liveStatus === 'working') return [[s.seat.id, s.seat.name, s.liveBubbleText,
+        s.liveActivityText, s.activeSubtaskCount, s.activeSubtasks]]
+      if (s.liveStatus === 'replied' && s.seat.id !== seat?.id) {
+        return [[s.seat.id, s.seat.name, s.lastOutputPreview || s.lastOutputFull]]
+      }
+      return []
+    }))
+  }
+}
 let pendingFullRender = false
 
 function computeMeetingFeedSig(snap) {
@@ -114,6 +136,8 @@ function isUserInteractingWithForm() {
 const createUiState = () => ({
   tab: 'office',
   selectedSeatId: null,
+  resultCollapsed: false,
+  stoppingSeats: new Map(),
   banner: null,
   bannerError: false,
   projectMenuOpen: false,
@@ -291,6 +315,7 @@ function pickDefaultModelForAgent(catalog, agentId) {
 function selectSeat(seatId) {
   if (ui.selectedSeatId === seatId) return
   ui.selectedSeatId = seatId
+  ui.resultCollapsed = false
   ui.dockHandoffOverride = null
   ui.meetingHandoffOverride = null
   if (seatId === null) {
@@ -468,16 +493,11 @@ function mountOrUpdateScene(compact) {
   if (!sceneCtrl || sceneCtrl.vp !== vp) {
     destroyScene()
     sceneCtrl = new IsometricOfficeController(vp, {
-      onSelectSeat: (seatId, opts) => {
+      onSelectSeat: (seatId) => {
         selectSeat(seatId)
         ui.editingPurpose = false
         ui.emptyDeskMenu = null
         ui.projectMenuOpen = false
-        const ls = snapshot?.liveSeats.find((s) => s.seat.id === seatId)
-        if (opts?.openAnswerIfReady && ls && ls.liveStatus === 'replied') {
-          void openAnswerModalFor(seatId)
-          return
-        }
         renderDynamic()
       },
       onClickDepartment: (deptId) => {
@@ -630,6 +650,40 @@ function ensureShell() {
 }
 
 function bindLiveStripActions(selected) {
+  rootEl.querySelectorAll('.working-subtask-row').forEach((row) => {
+    row.onkeydown = (event) => {
+      if (event.target !== row || !['Enter', ' '].includes(event.key)) return
+      event.preventDefault()
+      row.click()
+    }
+  })
+  rootEl.querySelectorAll('[data-stop-seat]').forEach((btn) => {
+    const seatId = btn.dataset.stopSeat
+    const dispatchId = btn.dataset.stopSubtask
+    const pending = ui.stoppingSeats
+    btn.disabled = pending.has(seatId)
+    if (btn.disabled && pending.get(seatId) === dispatchId) btn.textContent = '终止中…'
+    btn.onclick = async (event) => {
+      event.stopPropagation()
+      if (pending.has(seatId)) return
+      pending.set(seatId, dispatchId)
+      btn.disabled = true
+      btn.textContent = '终止中…'
+      try {
+        const res = dispatchId
+          ? await req('studio.stopSubtask', { seatId, dispatchId })
+          : await req('studio.stopEmployeeWork', { seatId })
+        snapshot = res.snapshot
+        setBanner(res.message, !res.ok)
+      } catch (err) {
+        if (pending !== ui.stoppingSeats) return
+        setBanner(`终止失败：${err.message || err}`, true)
+      } finally {
+        pending.delete(seatId)
+      }
+      renderDynamic()
+    }
+  })
   rootEl.querySelectorAll('[data-watch-seat]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation()
@@ -644,18 +698,28 @@ function bindLiveStripActions(selected) {
       renderDynamic()
     }
   })
-  const openAnswerStrip = document.getElementById('btn-open-answer-strip')
-  const openAnswerBtn = document.getElementById('btn-open-answer')
-  if (openAnswerStrip && selected) {
-    openAnswerStrip.onclick = (e) => {
-      if (e.target.closest('#btn-quick-handoff') || e.target.closest('[data-goto-seat]')) return
-      void openAnswerModalFor(selected.seat.id)
+  const toggle = document.getElementById('btn-toggle-result')
+  if (toggle && selected) {
+    toggle.onclick = () => {
+      ui.resultCollapsed = !ui.resultCollapsed
+      document.getElementById('employee-result-body').hidden = ui.resultCollapsed
+      toggle.textContent = ui.resultCollapsed ? '展开 ▾' : '收起 ▴'
+      toggle.setAttribute('aria-expanded', String(!ui.resultCollapsed))
+      lastDockSig = dockSignatures(snapshot, selected)
     }
   }
-  if (openAnswerBtn && selected) {
-    openAnswerBtn.onclick = (e) => {
-      e.stopPropagation()
-      void openAnswerModalFor(selected.seat.id)
+  const markRead = document.getElementById('btn-result-read')
+  if (markRead && selected) {
+    markRead.onclick = async () => {
+      markRead.disabled = true
+      try {
+        snapshot = await req('studio.markReplyRead', { seatId: selected.seat.id })
+        applySurgicalLiveUpdate()
+      } catch (err) {
+        if (err === staleScope) return
+        setBanner(`标记已读失败：${err.message || err}`, true)
+        renderDynamic()
+      }
     }
   }
   const quickHandoff = document.getElementById('btn-quick-handoff')
@@ -696,8 +760,21 @@ function applySurgicalLiveUpdate() {
 
   // 3. Update dock live working / reply strip ONLY (never touches inputs/selects!)
   const dockLive = document.getElementById('slot-dock-live')
-  if (dockLive) {
-    dockLive.innerHTML = renderDockLiveFeedback(snap, selected, compact)
+  if (dockLive && selected) {
+    const sig = dockSignatures(snap, selected)
+    if (sig.alerts !== lastDockSig?.alerts) {
+      dockLive.querySelector('#slot-dock-alerts').innerHTML = renderDockNotifications(snap, selected, compact)
+    }
+    if (sig.head !== lastDockSig?.head || sig.reply !== lastDockSig?.reply) {
+      const result = dockLive.querySelector('#slot-employee-result')
+      const body = result.querySelector('.employee-result-body')
+      const scrollTop = body?.scrollTop || 0
+      result.innerHTML = renderEmployeeResult(snap, selected, compact, ui.resultCollapsed)
+      if (body && sig.reply === lastDockSig?.reply) result.querySelector('.employee-result-body').scrollTop = scrollTop
+      const input = document.getElementById('dock-task-input') || document.getElementById('dock-hr-input')
+      if (input) input.placeholder = employeePlaceholder(selected)
+    }
+    lastDockSig = sig
   }
 
   // 4. Update Steward tab live working / reply strip ONLY (never touches form fields!)
@@ -852,6 +929,8 @@ function renderDynamic() {
       mainSlot.innerHTML = renderHrPage(snap, ui)
     }
   }
+
+  lastDockSig = showOffice && selected ? dockSignatures(snap, selected) : null
 
   // 5. Overlays (Modals & Drawers)
   const overlaySlot = document.getElementById('slot-overlays')
@@ -1915,11 +1994,6 @@ function bindAllEvents(selected) {
       selectSeat(sid)
       ui.editingPurpose = false
       ui.emptyDeskMenu = null
-      const ls = snapshot.liveSeats.find((s) => s.seat.id === sid)
-      if (ls?.liveStatus === 'replied') {
-        void openAnswerModalFor(sid)
-        return
-      }
       renderDynamic()
     }
   })

@@ -368,8 +368,9 @@ export async function dispatchToOfficialBotScoped(input: {
   model?: string | null
   effort?: string | null
   launchFn?: typeof launchStudioChatViaCli
+  steerNow?: boolean
   sendFn?: typeof sendToExistingSession
-}): Promise<{ delivered: boolean; detail: string; sessionId?: string | null; createdNew?: boolean }> {
+}): Promise<{ delivered: boolean; detail: string; sessionId?: string | null; createdNew?: boolean; steered?: boolean }> {
   const { botName, botFolderWorkspaceId, launchFn = launchStudioChatViaCli, sendFn = sendToExistingSession } = input
   if (!botFolderWorkspaceId || !/^folder:\S+$/.test(botFolderWorkspaceId)) {
     return { delivered: false, detail: `未定位到官方 Bot「${botName}」的专属文件夹工作区，已按项目隔离红线拒绝回退到共享主聊天，请先点击刷新同步官方 Bot。` }
@@ -382,13 +383,14 @@ export async function dispatchToOfficialBotScoped(input: {
   const handle = toOrcaSessionHandle(input.existingSessionId)
   if (normalizeSessionUuid(handle) === 'home') return { delivered: false, detail: '项目派活禁止使用 Home' }
   if (handle && !input.newChat) {
-    let result = await sendFn(handle, text)
+    const opts = input.steerNow ? { now: true } : undefined
+    let result = await sendFn(handle, text, opts)
     if (!result.delivered) {
       await runOrcaJson(['bot', 'chats', 'open', normalizeSessionUuid(handle)!, '--bot', botName])
-      result = await sendFn(handle, text)
+      result = await sendFn(handle, text, opts)
     }
     if (result.delivered) {
-      return { delivered: true, sessionId: handle, createdNew: false, detail: `已发送到官方 Bot「${botName}」在本项目的专属对话` }
+      return { delivered: true, sessionId: handle, createdNew: false, steered: result.steered, detail: `已发送到官方 Bot「${botName}」在本项目的专属对话` }
     }
   }
   const launch = await launchFn({
@@ -558,14 +560,29 @@ export async function launchStudioChatViaCli(input: {
 
 export async function sendToExistingSession(
   sessionId: string,
-  prompt: string
-): Promise<{ delivered: boolean; detail: string }> {
-  const handle = toOrcaSessionHandle(sessionId) ?? sessionId
-  const res = await runOrcaJson<unknown>(['agent', 'send', handle, prompt], 25000)
-  if (!res.ok) {
-    return { delivered: false, detail: res.error }
+  prompt: string,
+  opts?: { now?: boolean }
+): Promise<{ delivered: boolean; detail: string; steered?: boolean }> {
+  const args = ['agent', 'send', toOrcaSessionHandle(sessionId) ?? sessionId, prompt]
+  if (opts?.now) {
+    const immediate = await runOrcaJson([...args, '--now'], 25000)
+    if (immediate.ok) return { delivered: true, steered: true, detail: '已实时插话' }
+    // The running turn may just have ended, or this engine may not support steering.
   }
-  return { delivered: true, detail: '已发送到当前员工会话，正在后台处理…' }
+  const res = await runOrcaJson(args, 25000)
+  return res.ok
+    ? { delivered: true, steered: false, detail: '已发送到当前员工会话，正在后台处理…' }
+    : { delivered: false, steered: false, detail: res.error }
+}
+
+export async function stopOrchestrationWorker(dispatchId: string): Promise<{
+  ok: boolean; detail: string; processAction?: string | null
+}> {
+  const res = await runOrcaJson<{ processAction?: string | null }>(
+    ['orchestration', 'worker-stop', '--environment', 'local', '--dispatch', dispatchId], 20000)
+  return res.ok
+    ? { ok: true, detail: '子任务已终止', processAction: res.data?.processAction ?? null }
+    : { ok: false, detail: res.error }
 }
 
 export type SessionChatTurn = {

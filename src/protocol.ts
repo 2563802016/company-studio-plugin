@@ -133,6 +133,7 @@ export type ScopedSeatRuntime = {
   hasUnreadReply: boolean
   lastAutoHandoffAt: number | null
   pendingAutoHandoffOverride: boolean | null
+  stopRequested?: boolean
   activeHandoffFromSeatId?: string | null
   lastDispatchedAt?: number | null
 }
@@ -352,6 +353,7 @@ export type StudioSnapshot = {
 }
 
 export type DispatchOutcome = {
+  steered?: boolean
   delivered: boolean
   detail: string
   sessionId?: string | null
@@ -427,6 +429,14 @@ declare module 'orca' {
     'studio.removeRule': {
       input: { scopeKey?: string | null; seatId: string; ruleId: string }
       output: StudioSnapshot
+    }
+    'studio.stopSubtask': {
+      input: { scopeKey?: string | null; seatId?: string | null; dispatchId: string }
+      output: { ok: boolean; stopped: boolean; message: string; snapshot: StudioSnapshot }
+    }
+    'studio.stopEmployeeWork': {
+      input: { scopeKey?: string | null; seatId: string }
+      output: { ok: boolean; stoppedSubtasks: number; steeredParent: boolean; message: string; snapshot: StudioSnapshot }
     }
     'studio.markReplyRead': { input: { scopeKey?: string | null; seatId: string }; output: StudioSnapshot }
     'studio.meetingSend': {

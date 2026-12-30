@@ -60,68 +60,84 @@ export function esc(str) {
     .replace(/'/g, '&#39;')
 }
 
-/** Safe, lightweight Markdown renderer (always escapes raw HTML first) */
+// Keep worker and standalone panel previews identical, including legacy flattened replies.
+export function stripMarkdownForPreview(raw, maxLen = 260) {
+  const text = String(raw ?? '')
+    .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:^[ \t]*\1[ \t]*\r?$|(?![\s\S]))/gm,
+      (_, marker, code) => code.length > 100 ? ' [代码片段] ' : code)
+    .replace(/`{3,}\w*|~{3,}\w*/g, ' ')
+    .replace(/!?\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)/g, '$1')
+    .replace(/(^|\s)(?:>\s*)+/g, '$1')
+    .replace(/(^|\s)#{1,6}(?=\s)|#{2,}/g, ' ')
+    .replace(/^\s*(?:[-*+•]|\d+[.)])\s+/gm, '')
+    .replace(/\|+|:?-{3,}:?/g, ' ')
+    .replace(/[*`]+|_{2,}|~~/g, '')
+    .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1$2')
+    .replace(/\s+/g, ' ').trim()
+  if (maxLen <= 0) return ''
+  if (text.length <= maxLen) return text
+  const chars = Array.from(text.slice(0, maxLen * 2 + 1))
+  return chars.length > maxLen ? chars.slice(0, maxLen - 1).join('').trimEnd() + '…' : text
+}
+
+/** Escape once before parsing. Inline tokens never reprocess generated HTML or attributes. */
 export function renderSafeMarkdown(raw) {
-  const text = String(raw ?? '').trim()
-  if (!text) return '<div class="empty-hint">暂无内容</div>'
-
-  const blocks = []
-  const escaped = esc(text)
-  const fenced = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => {
-    const idx = blocks.length
-    blocks.push(`<pre><code>${code.trimEnd()}</code></pre>`)
-    return `\u0000BLOCK_${idx}\u0000`
-  })
-
-  const lines = fenced.split(/\r?\n/)
+  const lines = esc(raw).split(/\r?\n/)
   const out = []
-  let inList = false
-
-  const closeList = () => {
-    if (inList) {
-      out.push('</ul>')
-      inList = false
-    }
-  }
-
-  const inline = (line) =>
-    line
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<span class="md-link" title="$2">$1</span>')
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim()
-    if (!line) {
-      closeList()
-      continue
-    }
-    const blockMatch = line.match(/^\u0000BLOCK_(\d+)\u0000$/)
-    if (blockMatch) {
-      closeList()
-      out.push(blocks[Number(blockMatch[1])])
-      continue
-    }
-    const hMatch = line.match(/^#{1,3}\s+(.+)$/)
-    if (hMatch) {
-      closeList()
-      out.push(`<h3>${inline(hMatch[1])}</h3>`)
-      continue
-    }
-    const liMatch = line.match(/^(?:[-*•]|\d+\.)\s+(.+)$/)
-    if (liMatch) {
-      if (!inList) {
-        out.push('<ul>')
-        inList = true
+  const inline = (line) => line.replace(
+    /`([^`]+)`|\[([^\]]+)\]\((https:\/\/[^\s)]+)\)|\*\*([^*]+)\*\*|__([^_]+)__/g,
+    (token, code, label, url, bold, strong) => {
+      if (code) return `<code>${code}</code>`
+      if (url) {
+        if (/&(?:quot|#39|lt|gt);|[`\\]/.test(url)) return label
+        return `<span class="md-link" title="${url}">${label}</span>`
       }
-      out.push(`<li>${inline(liMatch[1])}</li>`)
-      continue
-    }
-    closeList()
-    out.push(`<p>${inline(line)}</p>`)
+      return `<strong>${bold || strong}</strong>`
+    })
+  const cells = (line) => line.trim().slice(1, -1).split('|')
+  const row = (line, tag) => `<tr>${cells(line).map((cell) =>
+    `<${tag}>${inline(cell.trim())}</${tag}>`).join('')}</tr>`
+  const tableRow = /^\s*\|.*\|\s*$/
+  const listItem = /^(?:(\d+)[.)]|[-*+•])\s+(.+)$/
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i++].trim()
+    if (!line) continue
+    const fence = line.match(/^(`{3,}|~{3,})/)
+    const heading = line.match(/^(#{1,4})\s+(.+)$/)
+    const item = line.match(listItem)
+    if (fence) {
+      const start = i
+      while (i < lines.length && lines[i].trim() !== fence[1]) i++
+      out.push(`<pre><code>${lines.slice(start, i).join('\n')}</code></pre>`)
+      i++
+    } else if (tableRow.test(line) && tableRow.test(lines[i]) &&
+        cells(lines[i]).every((v) => /^\s*:?-{3,}:?\s*$/.test(v))) {
+      i++
+      out.push(`<div class="md-table-wrap"><table class="md-table"><thead>${row(line, 'th')}</thead><tbody>`)
+      while (i < lines.length && tableRow.test(lines[i])) out.push(row(lines[i++], 'td'))
+      out.push('</tbody></table></div>')
+    } else if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(line)) {
+      out.push('<hr class="md-hr" />')
+    } else if (line.startsWith('&gt;')) {
+      const quote = [line]
+      while (i < lines.length && lines[i].trim().startsWith('&gt;')) quote.push(lines[i++].trim())
+      out.push(`<blockquote class="md-quote">${quote.map((q) => inline(q.slice(4).trim())).join('<br>')}</blockquote>`)
+    } else if (heading) {
+      const tag = heading[1].length === 4 ? 'h4' : 'h3'
+      out.push(`<${tag}>${inline(heading[2])}</${tag}>`)
+    } else if (item) {
+      const tag = item[1] ? 'ol' : 'ul'
+      out.push(`<${tag}><li>${inline(item[2])}</li>`)
+      while (i < lines.length) {
+        const next = lines[i].trim().match(listItem)
+        if (!next || Boolean(next[1]) !== Boolean(item[1])) break
+        out.push(`<li>${inline(next[2])}</li>`)
+        i++
+      }
+      out.push(`</${tag}>`)
+    } else out.push(`<p>${inline(line)}</p>`)
   }
-  closeList()
-  return out.join('')
+  return out.join('') || '<div class="empty-hint">暂无内容</div>'
 }
 
 function getModelPickerOptions(catalog, selectedAgent, selectedModel) {
@@ -253,14 +269,15 @@ function subtaskDot(st) {
 function renderSubtaskRows(ls, compact) {
   if (!ls.activeSubtasks?.length) return ''
   return `<div class="working-subtasks">${ls.activeSubtasks.map((st) => `
-    <button type="button" class="working-subtask-row" data-watch-subtask="${esc(st.dispatchId)}"
-      data-watch-seat="${esc(ls.seat.id)}" title="${esc([st.title, st.stateLabel, st.activityText].filter(Boolean).join(' · '))}">
+    <div class="working-subtask-row" role="button" tabindex="0" data-watch-subtask="${esc(st.dispatchId)}"
+      data-watch-seat="${esc(ls.seat.id)}" title="${esc(stripMarkdownForPreview([st.title, st.stateLabel, st.activityText].filter(Boolean).join(' · ')))}">
       <span aria-hidden="true">↳</span>${subtaskDot(st)}
       ${st.agent ? `<span class="subtask-agent truncate">${esc(st.agent)}</span>` : ''}
-      <span class="truncate subtask-title">${esc(st.title)}</span>
-      ${!compact && st.activityText ? `<span class="truncate subtask-activity">· ${esc(st.activityText)}</span>` : ''}
-      <span class="subtask-open">看进程</span>
-    </button>`).join('')}</div>`
+      <span class="truncate subtask-title">${esc(stripMarkdownForPreview(st.title))}</span>
+      ${!compact && st.activityText ? `<span class="truncate subtask-activity">· ${esc(stripMarkdownForPreview(st.activityText))}</span>` : ''}
+      <button type="button" class="subtask-open" data-watch-seat="${esc(ls.seat.id)}" data-watch-subtask="${esc(st.dispatchId)}">看进程</button>
+      <button type="button" class="pill-btn danger-soft" data-stop-subtask="${esc(st.dispatchId)}" data-stop-seat="${esc(ls.seat.id)}">⏹ 停止</button>
+    </div>`).join('')}</div>`
 }
 
 export function renderWorkingStrip(liveSeats, compact = false) {
@@ -275,7 +292,7 @@ export function renderWorkingStrip(liveSeats, compact = false) {
           <span class="spin-ring"></span>
           <div class="truncate">
             <strong>${esc(ls.seat.name)} ${ls.activeSubtaskCount ? esc(ls.liveBubbleText) : '工作中'}</strong>
-            <span style="opacity:0.82;"> · ${esc(ls.liveActivityText || ls.liveBubbleText)}</span>
+            <span style="opacity:0.82;"> · ${esc(stripMarkdownForPreview(ls.liveActivityText || ls.liveBubbleText))}</span>
           </div>
         </div>
         <div style="display:flex;gap:5px;flex-shrink:0;">
@@ -285,6 +302,7 @@ export function renderWorkingStrip(liveSeats, compact = false) {
               ? `<button type="button" class="pill-btn" style="padding:3px 9px;font-size:11px;" data-goto-seat="${esc(ls.seat.id)}">↗ 详情</button>`
               : ''
           }
+          <button type="button" class="pill-btn danger-soft" data-stop-seat="${esc(ls.seat.id)}">⏹ 终止</button>
         </div>
         </div>
         ${renderSubtaskRows(ls, compact)}
@@ -295,30 +313,22 @@ export function renderWorkingStrip(liveSeats, compact = false) {
     .join('')
 }
 
-export function renderDockLiveFeedback(snap, selected, compact = false) {
+export function renderDockNotifications(snap, selected, compact = false) {
   const seats = snap.liveSeats
-  const sel = selected ?? seats[0] ?? null
-  const isHrSelected = Boolean(sel && (sel.seat.locked || sel.seat.roleId === 'hr'))
-  const nextSeat =
-    sel && !isHrSelected && sel.seat.nextSeatId
-      ? seats.find((s) => s.seat.id === sel.seat.nextSeatId) ?? null
-      : null
-  const hasReply = Boolean(sel && (sel.lastOutputPreview || sel.lastOutputFull))
-
   return `
     ${renderWorkingStrip(seats, compact)}
     ${seats
       .filter(
         (ls) =>
           ls.liveStatus === 'replied' &&
-          ls.seat.id !== sel?.seat.id &&
+          ls.seat.id !== selected?.seat.id &&
           (ls.lastOutputPreview || ls.lastOutputFull)
       )
       .map(
         (ls) => `
       <div class="reply-strip" data-watch-seat="${esc(ls.seat.id)}">
         <div class="reply-strip-text">
-          <strong>${esc(ls.seat.name)} 已完成</strong>：${esc(ls.lastOutputPreview)}
+          <strong>${esc(ls.seat.name)} 已完成</strong>：${esc(stripMarkdownForPreview(ls.lastOutputPreview || ls.lastOutputFull))}
         </div>
         <div class="reply-strip-actions">
           <button type="button" class="pill-btn mint" data-watch-seat="${esc(ls.seat.id)}">查看结果</button>
@@ -332,31 +342,47 @@ export function renderDockLiveFeedback(snap, selected, compact = false) {
     `
       )
       .join('')}
-    ${
-      hasReply && sel.liveStatus !== 'working'
-        ? `
-      <div class="reply-strip" id="btn-open-answer-strip">
-        <div class="reply-strip-text">
-          <strong>${esc(sel.seat.name)} ${sel.liveStatus === 'replied' ? '已完成' : '最近回复'}</strong>：${esc(sel.lastOutputPreview)}
-        </div>
-        <div class="reply-strip-actions">
-          <button type="button" class="pill-btn mint" id="btn-open-answer">查看结果</button>
-          ${
-            !compact
-              ? `<button type="button" class="pill-btn" data-goto-seat="${esc(sel.seat.id)}">↗ 详情</button>`
-              : ''
-          }
-          ${
-            nextSeat && !compact
-              ? `<button type="button" class="pill-btn" id="btn-quick-handoff">交给 ${esc(nextSeat.seat.name)} →</button>`
-              : ''
-          }
-        </div>
-      </div>
-    `
-        : ''
-    }
   `
+}
+
+export function renderEmployeeResult(snap, sel, compact, collapsed) {
+  const reply = sel?.lastOutputFull || sel?.lastOutputPreview
+  if (!reply) return ''
+  const seat = sel.seat
+  const next = !compact && seat.nextSeatId && snap.liveSeats.find((s) => s.seat.id === seat.nextSeatId)
+  return `<article class="employee-result-card">
+    <header class="employee-result-head">
+      <span class="employee-result-title">
+        <span class="status-dot" style="background:${departmentAccent(seat.look?.outfitColor)}"></span>
+        <strong class="truncate">${esc(seat.name)} 最新结果</strong>
+        ${seat.hasUnreadReply ? '<span class="employee-result-badge">新回复</span>' : ''}
+        ${sel.liveStatus === 'working' ? '<span class="employee-result-badge previous">上一轮结果</span>' : ''}
+      </span>
+      <div class="employee-result-actions">
+        ${seat.hasUnreadReply ? '<button type="button" class="pill-btn mint" id="btn-result-read">✓ 已读</button>' : ''}
+        <button type="button" class="pill-btn" data-watch-seat="${esc(seat.id)}">💬 多轮对话</button>
+        ${!compact ? `<button type="button" class="pill-btn" data-goto-seat="${esc(seat.id)}">↗ 详情</button>` : ''}
+        ${next ? `<button type="button" class="pill-btn" id="btn-quick-handoff">交给 ${esc(next.seat.name)} →</button>` : ''}
+        <button type="button" class="pill-btn" id="btn-toggle-result" aria-controls="employee-result-body" aria-expanded="${!collapsed}">${collapsed ? '展开 ▾' : '收起 ▴'}</button>
+      </div>
+    </header>
+    <div id="employee-result-body" class="employee-result-body md-content"${collapsed ? ' hidden' : ''}>${renderSafeMarkdown(reply)}</div>
+  </article>`
+}
+
+export function renderDockLiveFeedback(snap, selected, compact = false, collapsed = false) {
+  return `<div id="slot-dock-alerts">${renderDockNotifications(snap, selected, compact)}</div>
+    <div id="slot-employee-result">${renderEmployeeResult(snap, selected, compact, collapsed)}</div>`
+}
+
+export function employeePlaceholder(sel) {
+  if (sel.liveStatus === 'working') {
+    return `「${sel.seat.name}」正在执行中… 直接发消息将实时插话纠偏，也可点上方 ⏹ 终止任务`
+  }
+  if (sel.seat.locked || sel.seat.roleId === 'hr') {
+    return '直接告诉安人事你想做什么：招程序员并配齐技能包、建部门、连工作流、找 GitHub 技能、制定规则… 支持 @ / 粘贴图片与语音'
+  }
+  return `给「${sel.seat.name} · ${sel.seat.title}」派活… 输入 @ 引用文件、/ 唤起技能、Ctrl+V 粘贴图片或语音输入`
 }
 
 export function renderHrLiveFeedback(snap) {
@@ -368,7 +394,7 @@ export function renderHrLiveFeedback(snap) {
   if (hrSeat.lastOutputPreview || hrSeat.lastOutputFull) {
     return `
       <div class="reply-strip" data-watch-seat="${esc(hrSeat.seat.id)}">
-        <div class="reply-strip-text"><strong>安人事汇报</strong>：${esc(hrSeat.lastOutputPreview)}</div>
+        <div class="reply-strip-text"><strong>安人事汇报</strong>：${esc(stripMarkdownForPreview(hrSeat.lastOutputPreview || hrSeat.lastOutputFull))}</div>
         <div class="reply-strip-actions">
           <button type="button" class="pill-btn mint" data-watch-seat="${esc(hrSeat.seat.id)}">查看结果</button>
           <button type="button" class="pill-btn" data-goto-seat="${esc(hrSeat.seat.id)}">↗ 详情</button>
@@ -732,11 +758,11 @@ export function renderMeetingFeedMarkup(snap, ui, compact = false) {
   return historyBar + shown
     .map((m) => {
       if (m.kind === 'handoff' || m.kind === 'system') {
-        const icon = m.kind === 'handoff' ? '🔀' : '🎉'
+        const icon = m.kind === 'handoff' ? '🔀' : m.content.startsWith('⏹') ? '' : '🎉'
         return `
           <div class="meeting-event-strip" data-meeting-message="${esc(m.id)}">
             <span>${icon}</span>
-            <span class="meeting-event-text">${esc(m.content)}</span>
+            <span class="meeting-event-text">${esc(stripMarkdownForPreview(m.content))}</span>
             <time class="meeting-event-time">${esc(formatMsgTime(m.createdAt))}</time>
           </div>
         `
@@ -758,7 +784,7 @@ export function renderMeetingFeedMarkup(snap, ui, compact = false) {
             </div>
             ${
               m.quoteAuthorName
-                ? `<div class="meeting-quote">引用 ${esc(m.quoteAuthorName)}：${esc(m.quotePreview || '')}</div>`
+                ? `<div class="meeting-quote">引用 ${esc(m.quoteAuthorName)}：${esc(stripMarkdownForPreview(m.quotePreview, 240))}</div>`
                 : ''
             }
             <div class="meeting-message-content md-content">${renderSafeMarkdown(m.content)}</div>
@@ -980,7 +1006,7 @@ export function renderMeetingDock(snap, ui, compact = false) {
           ui.meetingQuote
             ? `
           <div class="meeting-quote-banner">
-            <span class="truncate"><strong>引用 ${esc(ui.meetingQuote.authorName)}</strong>：${esc(String(ui.meetingQuote.content || '').replace(/\s+/g, ' ').slice(0, 140))}</span>
+            <span class="truncate"><strong>引用 ${esc(ui.meetingQuote.authorName)}</strong>：${esc(stripMarkdownForPreview(ui.meetingQuote.content, 140))}</span>
             <button type="button" class="chip-x" id="btn-meeting-clear-quote" title="取消引用">×</button>
           </div>
         `
@@ -1040,7 +1066,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
       ${renderUnifiedSeatPillRow(snap, sel, compact)}
       ${renderOfficialBotSyncBar(snap, ui, compact)}
 
-      <div id="slot-dock-live" style="display:flex;flex-direction:column;gap:7px;">${renderDockLiveFeedback(snap, sel, compact)}</div>
+      <div id="slot-dock-live">${renderDockLiveFeedback(snap, sel, compact, ui.resultCollapsed)}</div>
 
       ${
         isHrSelected
@@ -1053,7 +1079,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
             class="composer-textarea"
             id="dock-hr-input"
             rows="2"
-            placeholder="直接告诉安人事你想做什么：招程序员并配齐技能包、建部门、连工作流、找 GitHub 技能、制定规则… 支持 @ / 粘贴图片与语音"
+            placeholder="${esc(employeePlaceholder(sel))}"
           >${esc(ui.ruleDraft)}</textarea>
           <div class="composer-toolbar">
             <div class="composer-tools-left">
@@ -1098,7 +1124,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
             class="composer-textarea"
             id="dock-task-input"
             rows="2"
-            placeholder="给「${esc(sel.seat.name)} · ${esc(sel.seat.title)}」派活… 输入 @ 引用文件、/ 唤起技能、Ctrl+V 粘贴图片或语音输入"
+            placeholder="${esc(employeePlaceholder(sel))}"
           >${esc(ui.taskDraft)}</textarea>
           ${renderSameProjectBusyHint(snap, [sel.seat.id])}
           <div class="composer-toolbar">
@@ -1757,7 +1783,7 @@ export function renderMemoryModal(snap, ui) {
                       (j) => `
                     <div class="memory-journal-item">
                       <div class="memory-journal-name">📄 memory/${esc(j.name)}</div>
-                      <div class="memory-journal-preview">${esc(j.preview || '（空）')}</div>
+                      <div class="memory-journal-preview">${esc(stripMarkdownForPreview(j.preview) || '（空）')}</div>
                     </div>
                   `
                     )
@@ -1798,10 +1824,10 @@ export function renderAnswerTabs(ls, ui) {
   return `<div class="modal-subtask-tabs">
     <button type="button" data-answer-tab="" aria-pressed="${!id}">💬 主对话</button>
     ${tasks.map((st) => `<button type="button" data-answer-tab="${esc(st.dispatchId)}"
-      title="${esc(st.title)}" aria-pressed="${id === st.dispatchId}">${subtaskDot(st)}
-      <span class="truncate">⚙ ${esc(st.agent ? st.agent + ' · ' : '')}${esc(st.title)}</span></button>`).join('')}
+      title="${esc(stripMarkdownForPreview(st.title))}" aria-pressed="${id === st.dispatchId}">${subtaskDot(st)}
+      <span class="truncate">⚙ ${esc(st.agent ? st.agent + ' · ' : '')}${esc(stripMarkdownForPreview(st.title))}</span></button>`).join('')}
     </div>${current ? `<div class="modal-subtask-status">
-      <strong>${esc(current.stateLabel)}</strong><span>${esc(current.title)}</span>
+      <strong>${esc(current.stateLabel)}</strong><span>${esc(stripMarkdownForPreview(current.title))}</span>
       ${current.agent ? `<span class="subtask-agent">${esc(current.agent)}</span>` : ''}
     </div>` : ''}`
 }
@@ -1818,7 +1844,7 @@ export function renderAnswerThread(ls, ui) {
   }
   return `<div class="chat-thread">${history.map((t) => {
     if (t.role === 'user') return `<div class="chat-bubble-user">${esc(t.text)}</div>`
-    if (t.role === 'tool') return `<div class="chat-tool-pill">⚙ 执行工具：${esc(t.text)}</div>`
+    if (t.role === 'tool') return `<div class="chat-tool-pill">⚙ 执行工具：${esc(stripMarkdownForPreview(t.text))}</div>`
     return `<div class="chat-bubble-assistant"><div class="md-content">${renderSafeMarkdown(t.text)}</div></div>`
   }).join('')}</div>`
 }
