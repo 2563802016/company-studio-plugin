@@ -18,7 +18,7 @@ import {
   removeSkillFromHome,
   resolveSeatHomeDir,
   searchOnlineGitHubSkills,
-  writeEmployeeRuleFile
+  upsertEmployeeRule
 } from './skill-hunter'
 import { LOOK_PRESETS } from './templates'
 import { formatFileMentionPath } from './composer-tools'
@@ -588,6 +588,7 @@ export async function processHrActionInbox(input: {
   for (const fileName of files) {
     const fullPath = path.join(actionsDir, fileName)
     const fileResults: string[] = []
+    let ok = true
     try {
       const rawText = await readFile(fullPath, 'utf8')
       const parsed = JSON.parse(rawText.replace(/^\uFEFF/, '')) as
@@ -723,8 +724,7 @@ export async function processHrActionInbox(input: {
               installedBy: '安人事',
               createdAt: Date.now()
             }
-            seat.rules!.push(rule)
-            await writeEmployeeRuleFile(homeDir, rule)
+            seat.rules = upsertEmployeeRule(seat.rules, rule).rules
           }
 
           await ensureEmployeeHomeFiles(homeDir, seat)
@@ -812,11 +812,16 @@ export async function processHrActionInbox(input: {
 
         if (act.type === 'remove_skill') {
           const seat = findSeatByRef(seats, act.seatId || act.employee)
-          if (!seat || !act.slug) continue
+          if (!seat || !act.slug) {
+            ok = false
+            fileResults.push('未移除技能，请检查目标员工和技能名称')
+            continue
+          }
           const homeDir = resolveSeatHomeDir(seat, input.employeesRoot)
           const removed = await removeSkillFromHome(homeDir, act.slug)
           if (removed) changed = true
-          fileResults.push(`已为「${seat.name}」移除技能「${act.slug}」`)
+          else ok = false
+          fileResults.push(removed ? `已为「${seat.name}」移除技能「${act.slug}」` : `未移除「${seat.name}」的技能「${act.slug}」，请检查是否已安装及路径是否安全`)
           continue
         }
 
@@ -834,10 +839,9 @@ export async function processHrActionInbox(input: {
             installedBy: '安人事',
             createdAt: Date.now()
           }
-          seat.rules = [...(seat.rules ?? []), rule]
+          seat.rules = upsertEmployeeRule(seat.rules, rule).rules
           const homeDir = resolveSeatHomeDir(seat, input.employeesRoot)
           await ensureEmployeeHomeFiles(homeDir, seat)
-          await writeEmployeeRuleFile(homeDir, rule)
           changed = true
           fileResults.push(`已为「${seat.name}」安装规则「${rule.title}」`)
         }
@@ -861,7 +865,7 @@ export async function processHrActionInbox(input: {
       await rename(fullPath, doneFile).catch(() => {})
       await writeFile(
         `${doneFile}.result.json`,
-        JSON.stringify({ ok: true, processedAt: new Date().toISOString(), results: fileResults }, null, 2) + '\n',
+        JSON.stringify({ ok, processedAt: new Date().toISOString(), results: fileResults }, null, 2) + '\n',
         'utf8'
       ).catch(() => {})
       summaryLines.push(...fileResults)

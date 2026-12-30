@@ -1,5 +1,4 @@
 ﻿import { mkdir, stat, writeFile } from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import type { PluginRequestInput } from 'orca'
 import type { JsonValue, OrcaWorkerApi, PluginEvents } from 'orca/worker'
@@ -66,7 +65,7 @@ import {
   saveMemoryMdForHome,
   searchCompanySkills,
   searchOnlineGitHubSkills,
-  writeEmployeeRuleFile
+  upsertEmployeeRule
 } from './skill-hunter'
 import { DEFAULT_DEPARTMENTS, findRoleTemplate, LOOK_PRESETS, ROLE_TEMPLATES } from './templates'
 
@@ -568,11 +567,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         // One-time retroactive migration (v2: symlink-safe): copy legacy studio skills/rules into realBotHome
         if (realBotHome && updated.migratedLegacyToBot !== 2) {
           const legacyHome = resolveLegacyStudioHomeDir(updated, employeesRoot)
-          await migrateEmployeeHomeToOfficialBot(legacyHome, realBotHome, updated).catch(() => {})
+          await migrateEmployeeHomeToOfficialBot(legacyHome, realBotHome, updated)
           // Also check stray ~/.orca/bots/<name> if an earlier run guessed the folder by name
-          const guessedBotHome = path.join(os.homedir(), '.orca', 'bots', updated.botName || updated.name)
-          if (path.resolve(guessedBotHome).toLowerCase() !== path.resolve(realBotHome).toLowerCase()) {
-            await migrateEmployeeHomeToOfficialBot(guessedBotHome, realBotHome, updated).catch(() => {})
+          const guessedBotHome = resolveSeatHomeDir({ ...updated, botName: updated.botName || updated.name, workspacePath: undefined })
+          if (path.relative(guessedBotHome, realBotHome)) {
+            await migrateEmployeeHomeToOfficialBot(guessedBotHome, realBotHome, updated)
           }
           updated = { ...updated, migratedLegacyToBot: 2 }
           seatChanged = true
@@ -611,7 +610,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         activeSessionId: null,
         migratedLegacyToBot: 2
       }
-      await migrateEmployeeHomeToOfficialBot(oldHome, realBotHome, promotedSeat).catch(() => {})
+      await migrateEmployeeHomeToOfficialBot(oldHome, realBotHome, promotedSeat)
       if (seat.model || seat.agent) {
         void setOfficialBotModel({
           botNameOrId: match.name,
@@ -931,7 +930,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       syncedSeats.push(effectiveSeat)
       if (seatRulesChanged) {
         rulesMergedChanged = true
-        void ensureEmployeeHomeFiles(homeDir, effectiveSeat).catch(() => {})
+        await ensureEmployeeHomeFiles(homeDir, effectiveSeat)
       }
 
       const sessionMatch = findSessionForSeat(effectiveSeat)
@@ -1724,7 +1723,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
-  handle('studio.updateSeat', async ({ seatId, patch }) => {
+  handle('studio.updateSeat', async ({ seatId, patch }: PluginRequestInput<'studio.updateSeat'>) => {
+    const allowed = ['name', 'title', 'departmentId', 'seatIndex', 'projectId', 'handoffPolicy', 'nextSeatId', 'soulPurpose', 'look']
+    if (Object.keys(patch).some(key => !allowed.includes(key))) throw new Error('不能通过岗位设置更改员工目录或绑定信息')
     const cur = await loadState()
     const nextSeats = cur.seats.map((s) => (s.id === seatId ? { ...s, ...patch } : s))
     const updated = nextSeats.find((s) => s.id === seatId)
@@ -1839,15 +1840,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       installedBy: '安人事',
       createdAt: Date.now()
     }
-    const rules = [...(seat.rules ?? []), rule]
+    const { rules, rule: savedRule } = upsertEmployeeRule(seat.rules, rule)
     const nextSeats = cur.seats.map((s) => (s.id === seat.id ? { ...s, rules } : s))
     const { employeesRoot } = await readSettings()
     const homeDir = resolveSeatHomeDir(seat, employeesRoot)
     await ensureEmployeeHomeFiles(homeDir, { ...seat, rules })
-    await writeEmployeeRuleFile(homeDir, rule)
     await saveState({ ...cur, seats: nextSeats })
     const snapshot = await broadcastUpdate(false)
-    return { snapshot, rule, message: `安人事已为 ${seat.name} 安装规则「${rule.title}」` }
+    return { snapshot, rule: savedRule, message: `安人事已为 ${seat.name} 安装规则「${rule.title}」` }
   })
 
   handle('studio.searchGithubSkills', async ({ query }) => {
@@ -1879,12 +1879,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         installedBy: '安人事',
         createdAt: Date.now()
       }
-      const rules = [...(ruleTarget.rules ?? []), rule]
+      const { rules } = upsertEmployeeRule(ruleTarget.rules, rule)
       const nextSeats = cur.seats.map((s) => (s.id === ruleTarget.id ? { ...s, rules } : s))
       const { employeesRoot } = await readSettings()
       const homeDir = resolveSeatHomeDir(ruleTarget, employeesRoot)
       await ensureEmployeeHomeFiles(homeDir, { ...ruleTarget, rules })
-      await writeEmployeeRuleFile(homeDir, rule)
       await saveState({ ...cur, seats: nextSeats })
       const snapshot = await broadcastUpdate(false)
       return {
@@ -2174,7 +2173,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { installed, skipped, snapshot }
   })
 
-  handle('studio.removeSkill', async ({ seatId, slug }) => {
+  handle('studio.removeSkill', async ({ seatId, slug }: PluginRequestInput<'studio.removeSkill'>) => {
     const cur = await loadState()
     const { employeesRoot } = await readSettings()
     const seat = cur.seats.find((s) => s.id === seatId)

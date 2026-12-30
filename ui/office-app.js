@@ -971,11 +971,7 @@ function bindBottomEmployeeConsoleEvents(selected) {
     }
   }
   rootEl.querySelectorAll('[data-con-rm-skill]').forEach((btn) => {
-    btn.onclick = async () => {
-      const res = await req('studio.removeSkill', { seatId, slug: btn.dataset.conRmSkill })
-      snapshot = res.snapshot
-      renderDynamic()
-    }
+    btn.onclick = () => removeSkill(seatId, btn.dataset.conRmSkill, btn)
   })
 }
 
@@ -1354,7 +1350,7 @@ function bindAllEvents(selected) {
   bindBottomEmployeeConsoleEvents(selected)
   bindAnswerModalEvents()
   bindMemoryModalEvents(selected)
-  bindRulesModalEvents(selected)
+  bindRulesModalEvents()
   bindSettingsDrawerEvents(selected)
   bindWorkflowEvents()
   bindHrPageEvents()
@@ -2158,55 +2154,58 @@ async function runGithubSkillSearch(query) {
   }
 }
 
+async function removeSkill(seatId, slug, button) {
+  if (!seatId || !slug) return
+  button.disabled = true
+  try {
+    const res = await req('studio.removeSkill', { seatId, slug })
+    snapshot = res.snapshot
+    setBanner(res.removed ? `已卸载技能「${slug}」` : `未卸载技能「${slug}」，请检查是否已安装及路径是否安全`, !res.removed)
+  } catch {
+    setBanner(`卸载技能「${slug}」失败，请刷新后检查目录权限`, true)
+  } finally {
+    button.disabled = false
+    renderDynamic()
+  }
+}
+
+async function installSkill(seatId, skill, button) {
+  button.disabled = true
+  try {
+    const res = await req('studio.installSkills', { seatId, skills: [skill] })
+    snapshot = res.snapshot
+    const changed = res.installed.includes(skill.slug)
+    const present = snapshot.liveSeats.some(ls => ls.seat.id === seatId && ls.installedSkills.includes(skill.slug))
+    if (changed) setBanner(`已安装技能「${skill.slug}」`)
+    else setBanner(present ? `未更新技能「${skill.slug}」` : `未安装技能「${skill.slug}」，请检查来源与目标目录`, !present)
+  } catch {
+    setBanner(`安装技能「${skill.slug}」失败，请刷新后检查目录权限`, true)
+  } finally {
+    button.disabled = false
+    renderDynamic()
+  }
+}
+
 function bindGithubSkillInstallButtons(targetSeatId) {
   rootEl.querySelectorAll('[data-install-gh-skill]').forEach((btn) => {
     btn.onclick = async () => {
       if (!targetSeatId) return
       const slug = btn.dataset.installGhSkill
-      if (btn.dataset.ghInstalled === '1') {
-        btn.disabled = true
-        const res = await req('studio.removeSkill', { seatId: targetSeatId, slug })
-        snapshot = res.snapshot
-        setBanner(`已卸载技能「${slug}」`)
-        renderDynamic()
-        return
-      }
-      btn.disabled = true
-      btn.textContent = '安装中…'
-      const res = await req('studio.installSkills', {
-        seatId: targetSeatId,
-        skills: [
-          {
-            slug,
-            source: 'github',
-            rawUrl: btn.dataset.ghRaw,
-            repo: btn.dataset.ghRepo,
-            repoUrl: btn.dataset.ghUrl
-          }
-        ]
-      })
-      snapshot = res.snapshot
-      setBanner(
-        res.installed.length > 0
-          ? `安人事已从 GitHub 安装技能「${res.installed[0]}」`
-          : '下载安装该 GitHub 技能失败，请稍后重试',
-        res.installed.length === 0
-      )
-      renderDynamic()
+      if (btn.dataset.ghInstalled === '1') return removeSkill(targetSeatId, slug, btn)
+      await installSkill(targetSeatId, {
+        slug, source: 'github', rawUrl: btn.dataset.ghRaw, repo: btn.dataset.ghRepo, repoUrl: btn.dataset.ghUrl
+      }, btn)
     }
   })
 }
 
-function bindRulesModalEvents(selected) {
-  if (ui.activeModal !== 'rules' || !selected) return
-  const seatId = ui.stewardTargetId || selected.seat.id
-
+function bindRulesModalEvents() {
   const targetSel = document.getElementById('steward-modal-target')
-  if (targetSel) {
-    targetSel.onchange = () => {
-      ui.stewardTargetId = targetSel.value
-      renderDynamic()
-    }
+  if (!targetSel?.value) return
+  const seatId = targetSel.value
+  targetSel.onchange = () => {
+    ui.stewardTargetId = targetSel.value
+    renderDynamic()
   }
 
   const ta = document.getElementById('rule-instruction-input')
@@ -2261,13 +2260,7 @@ function bindRulesModalEvents(selected) {
   bindGithubSkillInstallButtons(seatId)
 
   rootEl.querySelectorAll('[data-modal-rm-skill]').forEach((btn) => {
-    btn.onclick = async () => {
-      const slug = btn.dataset.modalRmSkill
-      const res = await req('studio.removeSkill', { seatId, slug })
-      snapshot = res.snapshot
-      setBanner(`已卸载技能「${slug}」`)
-      renderDynamic()
-    }
+    btn.onclick = () => removeSkill(seatId, btn.dataset.modalRmSkill, btn)
   })
 
   rootEl.querySelectorAll('[data-toggle-rule]').forEach((btn) => {
@@ -2622,39 +2615,16 @@ function bindHrPageEvents() {
   })
 
   rootEl.querySelectorAll('[data-hr-rm-skill]').forEach((btn) => {
-    btn.onclick = async () => {
-      if (!curTargetId) return
-      const slug = btn.dataset.hrRmSkill
-      const res = await req('studio.removeSkill', { seatId: curTargetId, slug })
-      snapshot = res.snapshot
-      setBanner(`已撤回卸载技能「${slug}」`)
-      renderDynamic()
-    }
+    btn.onclick = () => removeSkill(curTargetId, btn.dataset.hrRmSkill, btn)
   })
   rootEl.querySelectorAll('[data-hr-toggle-skill]').forEach((btn) => {
     btn.onclick = async () => {
       if (!curTargetId) return
       const slug = btn.dataset.hrToggleSkill
-      if (btn.dataset.skillHas === '1') {
-        const res = await req('studio.removeSkill', { seatId: curTargetId, slug })
-        snapshot = res.snapshot
-        setBanner(`已撤回卸载技能「${slug}」`)
-        renderDynamic()
-        return
-      }
-      const res = await req('studio.installSkills', {
-        seatId: curTargetId,
-        skills: [
-          {
-            slug,
-            source: btn.dataset.skillSource,
-            ...(btn.dataset.skillDir ? { sourceDir: btn.dataset.skillDir } : {})
-          }
-        ]
-      })
-      snapshot = res.snapshot
-      setBanner(`已装配技能「${slug}」`)
-      renderDynamic()
+      if (btn.dataset.skillHas === '1') return removeSkill(curTargetId, slug, btn)
+      await installSkill(curTargetId, {
+        slug, source: btn.dataset.skillSource, ...(btn.dataset.skillDir ? { sourceDir: btn.dataset.skillDir } : {})
+      }, btn)
     }
   })
 

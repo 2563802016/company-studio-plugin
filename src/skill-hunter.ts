@@ -1,8 +1,9 @@
-import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { EmployeeRule, EmployeeSeat, SkillCatalogEntry, SkillInstallSpec } from './protocol'
-import { BUNDLED_COMPANY_SKILLS, findBundledSkill } from './templates'
+import { checkedHome, checkFile, copySkill, deleteSkill, inspectEntry, skillLocations, skillRoots, UnsafeSkillPath, validSkillSlug, writableSkillFolders, writeIfChanged } from './skill-paths'
+import { findBundledSkill } from './templates'
 
 const GH_HEADERS = {
   'User-Agent': 'orca-company-studio/3.1',
@@ -31,7 +32,17 @@ function sanitizeSlug(raw: string): string {
 }
 
 export function employeeRuleSlug(raw: string): string {
-  return sanitizeSlug(raw)
+  const slug = sanitizeSlug(raw)
+  return validSkillSlug(slug) ? slug : ''
+}
+
+// One slug maps to one rule file. Keep its identity when the same rule is installed again.
+export function upsertEmployeeRule(current: readonly EmployeeRule[] = [], rule: EmployeeRule) {
+  const previous = current.find(item => item.slug === rule.slug)
+  const next = previous ? { ...rule, id: previous.id, createdAt: previous.createdAt } : rule
+  const bySlug = new Map(current.map(item => [item.slug, item]))
+  bySlug.set(rule.slug, next)
+  return { rules: [...bySlug.values()], rule: next }
 }
 
 function renderRuleSection(rules: readonly EmployeeRule[] = []): string {
@@ -48,41 +59,45 @@ function renderRuleSection(rules: readonly EmployeeRule[] = []): string {
 async function syncRuleIndex(homeDir: string, rules: readonly EmployeeRule[] = []): Promise<void> {
   const section = renderRuleSection(rules)
   for (const file of [path.join(homeDir, 'SOUL.md'), path.join(homeDir, 'AGENTS.md')]) {
-    let text = ''
-    try {
-      text = await readFile(file, 'utf8')
-    } catch {
-      continue
-    }
-    text = text
-      .replace(/^## 岗位专属规则（由安人事配置）[\s\S]*?(?=^## |$)/m, '')
-      .replace(/\n{3,}/g, '\n\n')
-      .trimEnd()
-    if (section) text = `${text}\n\n${section}\n`
-    await writeFile(file, text, 'utf8')
+    if (!(await checkFile(file))) continue
+    const original = await readFile(file, 'utf8')
+    // An explicit end marker lets a rule itself contain Markdown headings. Also clean up legacy blocks.
+    const text = original
+      .replace(/^<!-- company-studio:rules -->\r?\n[\s\S]*?^<!-- \/company-studio:rules -->\r?\n?/gm, '')
+      .replace(/^## 岗位专属规则（由安人事配置）\r?\n[\s\S]*?(?=^## |(?![\s\S]))/gm, '')
+    if (!section && text === original) continue
+    const block = section ? `\n\n<!-- company-studio:rules -->\n${section}\n<!-- /company-studio:rules -->` : ''
+    await writeIfChanged(file, `${text.trimEnd()}${block}\n`)
   }
 }
 
+async function checkedRulesDir(homeDir: string): Promise<string> {
+  const dir = path.join(await checkedHome(homeDir), 'rules')
+  const entry = await inspectEntry(dir)
+  if (entry && (!entry.isDirectory() || entry.isSymbolicLink())) throw new UnsafeSkillPath()
+  return dir
+}
+
 export async function writeEmployeeRuleFile(homeDir: string, rule: EmployeeRule): Promise<void> {
-  const slug = sanitizeSlug(rule.slug || rule.title || rule.id) || rule.id
-  await mkdir(path.join(homeDir, 'rules'), { recursive: true })
-  await writeFile(
-    path.join(homeDir, 'rules', `${slug}.md`),
-    `---\ntitle: ${rule.title.replace(/\r?\n/g, ' ')}\ninstalledBy: ${rule.installedBy}\nenabled: ${rule.enabled}\n---\n\n${rule.content.trim()}\n`,
-    'utf8'
-  )
+  const slug = rule.slug || employeeRuleSlug(rule.title || rule.id)
+  if (!validSkillSlug(slug)) throw new UnsafeSkillPath()
+  const dir = await checkedRulesDir(homeDir)
+  await mkdir(dir, { recursive: true })
+  await writeIfChanged(path.join(dir, `${slug}.md`), `---\ntitle: ${rule.title.replace(/\r?\n/g, ' ')}\ninstalledBy: ${rule.installedBy}\nenabled: ${rule.enabled}\n---\n\n${rule.content.trim()}\n`)
 }
 
 export async function removeEmployeeRuleFile(homeDir: string, slug: string): Promise<void> {
-  const safe = sanitizeSlug(slug)
-  if (safe) await rm(path.join(homeDir, 'rules', `${safe}.md`), { force: true }).catch(() => {})
+  if (!validSkillSlug(slug)) throw new UnsafeSkillPath()
+  const file = path.join(await checkedRulesDir(homeDir), `${slug}.md`)
+  if (await checkFile(file)) await rm(file)
 }
 
 /** Read rules written to disk (e.g. by the Steward Agent directly) and merge with stored rules */
 export async function readDiskRulesForHome(homeDir: string): Promise<EmployeeRule[]> {
-  const rulesDir = path.join(homeDir, 'rules')
+  let rulesDir: string
   let entries: string[]
   try {
+    rulesDir = await checkedRulesDir(homeDir)
     entries = await readdir(rulesDir)
   } catch {
     return []
@@ -92,8 +107,9 @@ export async function readDiskRulesForHome(homeDir: string): Promise<EmployeeRul
     if (!name.toLowerCase().endsWith('.md')) continue
     const filePath = path.join(rulesDir, name)
     try {
+      const slug = name.slice(0, -3)
+      if (!validSkillSlug(slug) || !(await checkFile(filePath))) continue
       const raw = await readFile(filePath, 'utf8')
-      const slug = sanitizeSlug(name.slice(0, -3)) || name.slice(0, -3)
       const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/)
       let title = slug
       let installedBy = '安人事'
@@ -138,7 +154,8 @@ export function resolveLegacyStudioHomeDir(
   seat: Pick<EmployeeSeat, 'name' | 'id'>,
   customEmployeesRoot?: string
 ): string {
-  const safeName = sanitizeSlug(seat.name || seat.id) || seat.id
+  const safeName = sanitizeSlug(seat.name || seat.id) || sanitizeSlug(seat.id)
+  if (!safeName) throw new UnsafeSkillPath()
   return path.join(resolveDefaultEmployeesRoot(customEmployeesRoot), safeName)
 }
 
@@ -173,6 +190,7 @@ export function resolveSeatHomeDir(seat: EmployeeSeat, customEmployeesRoot?: str
     return seat.workspacePath
   }
   if (seat.bindingKind === 'orca-bot' && seat.botName) {
+    if (/[/\\:]/.test(seat.botName) || /^\.{1,2}$/.test(seat.botName)) throw new UnsafeSkillPath()
     return path.join(os.homedir(), '.orca', 'bots', seat.botName)
   }
   return resolveLegacyStudioHomeDir(seat, customEmployeesRoot)
@@ -181,50 +199,33 @@ export function resolveSeatHomeDir(seat: EmployeeSeat, customEmployeesRoot?: str
 export async function ensureEmployeeHomeFiles(
   homeDir: string,
   seat: Pick<EmployeeSeat, 'name' | 'title' | 'soulPurpose' | 'rules' | 'bindingKind'>,
-  opts?: { preserveExistingSoul?: boolean }
+  opts?: { preserveExistingSoul?: boolean; preserveExistingRules?: boolean }
 ): Promise<void> {
-  await mkdir(path.join(homeDir, 'skills'), { recursive: true })
-  await mkdir(path.join(homeDir, 'rules'), { recursive: true })
+  const [skillsDir] = await skillRoots(homeDir)
+  const rulesDir = await checkedRulesDir(homeDir)
+  await mkdir(skillsDir, { recursive: true })
+  await mkdir(rulesDir, { recursive: true })
   await mkdir(path.join(homeDir, 'memory'), { recursive: true })
   const soulPath = path.join(homeDir, 'SOUL.md')
   const agentsPath = path.join(homeDir, 'AGENTS.md')
   const memoryPath = path.join(homeDir, 'MEMORY.md')
   const preserveSoul = opts?.preserveExistingSoul ?? seat.bindingKind === 'orca-bot'
 
-  let hasExistingSoul = false
-  try {
-    const st = await stat(soulPath)
-    hasExistingSoul = st.isFile() && st.size > 0
-  } catch {
-    hasExistingSoul = false
-  }
-
+  const hasExistingSoul = (await checkFile(soulPath))?.size
   if (!preserveSoul || !hasExistingSoul) {
     const soulContent = `# ${seat.name} · ${seat.title}\n\n${seat.soulPurpose}\n\n## 工作协作原则\n- 严格读取本目录 \`skills/\` 下为你装配的岗位技能指南，以及 \`rules/\` 下安人事为你安装的岗位规则。\n- 交付物必须结构清晰，便于老板审批或无缝交给下一棒同事。\n`
-    await writeFile(soulPath, soulContent, 'utf8')
+    await writeIfChanged(soulPath, soulContent)
   }
 
-  try {
-    await stat(agentsPath)
-  } catch {
-    await writeFile(
-      agentsPath,
-      `# ${seat.name} 工作指南\n\n请先阅读 \`SOUL.md\` 确认你的岗位职责，并遵守 \`skills/\` 与 \`rules/\` 目录中的技能与规则。\n`,
-      'utf8'
-    )
+  if (!(await checkFile(agentsPath))) {
+    await writeIfChanged(agentsPath, `# ${seat.name} 工作指南\n\n请先阅读 \`SOUL.md\` 确认你的岗位职责，并遵守 \`skills/\` 与 \`rules/\` 目录中的技能与规则。\n`)
   }
 
-  try {
-    await stat(memoryPath)
-  } catch {
-    await writeFile(
-      memoryPath,
-      `# ${seat.name} 长期记忆\n\n`,
-      'utf8'
-    )
+  if (!(await checkFile(memoryPath))) await writeIfChanged(memoryPath, `# ${seat.name} 长期记忆\n\n`)
+  for (const rule of seat.rules ?? []) {
+    if (opts?.preserveExistingRules && validSkillSlug(rule.slug) && await checkFile(path.join(rulesDir, `${rule.slug}.md`))) continue
+    await writeEmployeeRuleFile(homeDir, rule)
   }
-
-  for (const rule of seat.rules ?? []) await writeEmployeeRuleFile(homeDir, rule)
   await syncRuleIndex(homeDir, seat.rules ?? [])
 }
 
@@ -237,51 +238,41 @@ export async function migrateEmployeeHomeToOfficialBot(
   const migratedSkills: string[] = []
   let migratedRules = 0
 
-  await ensureEmployeeHomeFiles(botHomeDir, { ...seat, bindingKind: 'orca-bot' }, { preserveExistingSoul: true })
-
-  if (path.resolve(fromHomeDir).toLowerCase() === path.resolve(botHomeDir).toLowerCase()) {
-    return { migratedSkills, migratedRules }
+  const source = await checkedHome(fromHomeDir)
+  const destination = await checkedHome(botHomeDir)
+  const sameHome = !path.relative(source, destination)
+  const existing = await readDiskRulesForHome(destination)
+  const rules = new Map(existing.map(rule => [rule.slug, rule]))
+  for (const rule of seat.rules ?? []) {
+    if (!rules.has(rule.slug)) rules.set(rule.slug, rule)
   }
-
-  // 1. Copy skills into official bot's skills/ + .claude/skills + .agents/skills + .codex/skills
-  const oldSkills = await listInstalledSkillsForHome(fromHomeDir)
-  for (const slug of oldSkills) {
-    const srcDir = path.join(fromHomeDir, 'skills', slug)
-    const dstDir = path.join(botHomeDir, 'skills', slug)
-    try {
-      await mkdir(path.dirname(dstDir), { recursive: true })
-      await cp(srcDir, dstDir, { recursive: true, force: false })
-      await mirrorSkillToAgentDirs(botHomeDir, slug)
-      migratedSkills.push(slug)
-    } catch {
-      // ignore already-existing or unreadable skill folder
+  if (!sameHome) {
+    for (const rule of await readDiskRulesForHome(source)) {
+      if (!rules.has(rule.slug)) rules.set(rule.slug, rule)
+      if (!existing.some(current => current.slug === rule.slug)) migratedRules++
     }
   }
+  await ensureEmployeeHomeFiles(destination, { ...seat, rules: [...rules.values()], bindingKind: 'orca-bot' }, {
+    preserveExistingSoul: true, preserveExistingRules: true
+  })
+  if (sameHome || !(await inspectEntry(source))) return { migratedSkills, migratedRules }
 
-  // 2. Copy disk rules into official bot's rules/ and sync rule section to SOUL.md
-  const oldDiskRules = await readDiskRulesForHome(fromHomeDir)
-  for (const r of oldDiskRules) {
-    await writeEmployeeRuleFile(botHomeDir, r)
-    migratedRules += 1
+  for (const slug of await listInstalledSkillsForHome(source, true)) {
+    const { folders: [src] } = await skillLocations(source, slug)
+    const [target, ...mirrors] = await writableSkillFolders(destination, slug)
+    const copied = await copySkill(src, target, false)
+    const mirrored = await mirrorSkillToAgentDirs(target, mirrors, false)
+    if (copied || mirrored) migratedSkills.push(slug)
   }
-  const combinedRules = [...(seat.rules ?? [])]
-  for (const dr of oldDiskRules) {
-    if (!combinedRules.some((x) => x.slug === dr.slug)) combinedRules.push(dr)
-  }
-  await syncRuleIndex(botHomeDir, combinedRules)
 
-  // 3. Copy MEMORY.md only if bot's MEMORY.md has no real entries yet and source has meaningful content
-  try {
-    const srcMem = (await readFile(path.join(fromHomeDir, 'MEMORY.md'), 'utf8')).trim()
-    const dstMem = (await readFile(path.join(botHomeDir, 'MEMORY.md'), 'utf8')).trim()
+  const sourceMemory = path.join(source, 'MEMORY.md')
+  const targetMemory = path.join(destination, 'MEMORY.md')
+  if (await checkFile(sourceMemory)) {
+    const srcMem = (await readFile(sourceMemory, 'utf8')).trim()
+    const dstMem = (await readFile(targetMemory, 'utf8')).trim()
     const stripHeadings = (s: string) => s.replace(/^#[^\n]*$/gm, '').trim()
-    if (stripHeadings(srcMem).length > 0 && stripHeadings(dstMem).length === 0) {
-      await writeFile(path.join(botHomeDir, 'MEMORY.md'), srcMem + '\n', 'utf8')
-    }
-  } catch {
-    // ignore missing memory files
+    if (stripHeadings(srcMem) && !stripHeadings(dstMem)) await writeIfChanged(targetMemory, srcMem + '\n')
   }
-
   return { migratedSkills, migratedRules }
 }
 
@@ -590,55 +581,42 @@ export async function searchOnlineGitHubSkills(
   }
 }
 
-export async function listInstalledSkillsForHome(homeDir: string): Promise<string[]> {
-  const skillsDir = path.join(homeDir, 'skills')
+export async function listInstalledSkillsForHome(homeDir: string, strict = false): Promise<string[]> {
   try {
-    const entries = await readdir(skillsDir, { withFileTypes: true })
+    const [root] = await skillRoots(homeDir, strict)
+    if (!(await inspectEntry(root))) return []
     const result: string[] = []
-    for (const ent of entries) {
-      if (!ent.isDirectory()) continue
+    for (const entry of await readdir(root, { withFileTypes: true })) {
+      if (!validSkillSlug(entry.name) || (!entry.isDirectory() && !entry.isSymbolicLink())) continue
       try {
-        const s = await stat(path.join(skillsDir, ent.name, 'SKILL.md'))
-        if (s.isFile()) result.push(ent.name)
-      } catch {
-        // ignore folders without SKILL.md
+        const folder = entry.isSymbolicLink() ? (await skillLocations(homeDir, entry.name)).folders[0] : path.join(root, entry.name)
+        if (await checkFile(path.join(folder, 'SKILL.md'))) result.push(entry.name)
+      } catch (error) {
+        if (strict || !(error instanceof UnsafeSkillPath)) throw error
       }
     }
     return result.sort()
-  } catch {
-    return []
+  } catch (error) {
+    if (!strict && error instanceof UnsafeSkillPath) return []
+    throw error
   }
 }
 
-async function mirrorSkillToAgentDirs(homeDir: string, slug: string): Promise<void> {
-  const skillsRoot = path.join(homeDir, 'skills')
-  const srcDir = path.join(skillsRoot, slug)
-  let realSkillsRoot: string
-  try {
-    realSkillsRoot = (await realpath(skillsRoot)).toLowerCase()
-  } catch {
-    realSkillsRoot = path.resolve(skillsRoot).toLowerCase()
+async function mirrorSkillToAgentDirs(source: string, mirrors: string[], overwrite = true): Promise<boolean> {
+  let changed = false
+  for (const mirror of mirrors) {
+    if (await copySkill(source, mirror, overwrite)) changed = true
   }
-  const mirrorRoots = [
-    path.join(homeDir, '.agents', 'skills', slug),
-    path.join(homeDir, '.claude', 'skills', slug),
-    path.join(homeDir, '.codex', 'skills', slug)
-  ]
-  for (const dest of mirrorRoots) {
-    try {
-      const destParent = path.dirname(dest)
-      await mkdir(destParent, { recursive: true })
-      const realDestParent = (await realpath(destParent)).toLowerCase()
-      // Official Orca Bots symlink .claude/skills -> ../skills; never rm/cp when parent resolves to skills/ itself!
-      if (realDestParent === realSkillsRoot) {
-        continue
-      }
-      await rm(dest, { recursive: true, force: true })
-      await cp(srcDir, dest, { recursive: true })
-    } catch {
-      // best effort mirror
-    }
-  }
+  return changed
+}
+
+async function skillMarkdown(spec: SkillInstallSpec): Promise<string | undefined> {
+  if (spec.source === 'company-library') return findBundledSkill(spec.slug)?.markdown
+  if (spec.source === 'custom') return spec.markdown
+  if (spec.source !== 'github' || !spec.rawUrl) return
+  const md = await fetchTextWithTimeout(spec.rawUrl, 12000)
+  if (!md?.trim()) return
+  return /^---\r?\n/.test(md) ? md : `---\nname: ${spec.slug}\ndescription: Installed from GitHub ${spec.repo || spec.repoUrl || ''}\n---\n\n${md}`
 }
 
 export async function installSkillsToHome(
@@ -647,72 +625,43 @@ export async function installSkillsToHome(
 ): Promise<{ installed: string[]; skipped: string[] }> {
   const installed: string[] = []
   const skipped: string[] = []
-  const skillsBase = path.join(homeDir, 'skills')
-  await mkdir(skillsBase, { recursive: true })
-
   for (const spec of specs) {
-    const slug = sanitizeSlug(spec.slug)
-    if (!slug) {
-      skipped.push(spec.slug)
-      continue
-    }
-    const targetDir = path.join(skillsBase, slug)
+    const { slug } = spec
     try {
-      if (spec.source === 'company-library') {
-        const bundled = findBundledSkill(spec.slug) ?? findBundledSkill(slug)
-        if (!bundled) {
-          skipped.push(spec.slug)
+      const [target, ...mirrors] = await writableSkillFolders(homeDir, slug)
+      let changed: boolean
+      if (spec.source === 'host-local' && spec.sourceDir) {
+        const source = await realpath(spec.sourceDir)
+        if (!(await checkFile(path.join(source, 'SKILL.md')))) {
+          skipped.push(slug)
           continue
         }
-        await mkdir(targetDir, { recursive: true })
-        await writeFile(path.join(targetDir, 'SKILL.md'), bundled.markdown, 'utf8')
-      } else if (spec.source === 'host-local' && spec.sourceDir) {
-        await rm(targetDir, { recursive: true, force: true })
-        await cp(spec.sourceDir, targetDir, { recursive: true })
-      } else if (spec.source === 'github' && spec.rawUrl) {
-        const md = await fetchTextWithTimeout(spec.rawUrl, 12000)
-        if (!md || !md.trim()) {
-          skipped.push(spec.slug)
-          continue
-        }
-        const normalized = /^---\r?\n/.test(md)
-          ? md
-          : `---\nname: ${slug}\ndescription: Installed from GitHub ${spec.repo || spec.repoUrl || ''}\n---\n\n${md}`
-        await mkdir(targetDir, { recursive: true })
-        await writeFile(path.join(targetDir, 'SKILL.md'), normalized, 'utf8')
-      } else if (spec.source === 'custom' && spec.markdown) {
-        await mkdir(targetDir, { recursive: true })
-        await writeFile(path.join(targetDir, 'SKILL.md'), spec.markdown, 'utf8')
+        changed = await copySkill(source, target)
       } else {
-        skipped.push(spec.slug)
-        continue
+        const md = await skillMarkdown(spec)
+        if (!md) {
+          skipped.push(slug)
+          continue
+        }
+        await mkdir(target, { recursive: true })
+        changed = await writeIfChanged(path.join(target, 'SKILL.md'), md)
       }
-      await mirrorSkillToAgentDirs(homeDir, slug)
-      installed.push(slug)
-    } catch {
-      skipped.push(spec.slug)
+      const mirrored = await mirrorSkillToAgentDirs(target, mirrors)
+      if (changed || mirrored) installed.push(slug)
+      else skipped.push(slug)
+    } catch (error) {
+      if (!(error instanceof UnsafeSkillPath)) throw error
+      skipped.push(slug)
     }
   }
   return { installed, skipped }
 }
 
 export async function removeSkillFromHome(homeDir: string, slug: string): Promise<boolean> {
-  const safe = sanitizeSlug(slug)
-  if (!safe) return false
-  const dirs = [
-    path.join(homeDir, 'skills', safe),
-    path.join(homeDir, '.agents', 'skills', safe),
-    path.join(homeDir, '.claude', 'skills', safe),
-    path.join(homeDir, '.codex', 'skills', safe)
-  ]
-  let anyRemoved = false
-  for (const dir of dirs) {
-    try {
-      await rm(dir, { recursive: true, force: true })
-      anyRemoved = true
-    } catch {
-      // ignore
-    }
+  try {
+    return await deleteSkill(homeDir, slug)
+  } catch (error) {
+    if (error instanceof UnsafeSkillPath) return false
+    throw error
   }
-  return anyRemoved
 }
