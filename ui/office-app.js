@@ -6,6 +6,10 @@ import {
   LOOK_SWATCHES,
   MEETING_DEFAULT_LIMIT,
   renderAnswerModal,
+  renderAnswerTabs,
+  renderAnswerThread,
+  renderSeatWorking,
+  meetingWorkingText,
   renderBottomWorkspace,
   renderCommandDock,
   renderComposerAttachmentsMarkup,
@@ -172,6 +176,12 @@ const createUiState = () => ({
   answerLoading: false,
   answerText: '',
   answerTurns: [],
+  answerSubtaskId: null,
+  answerSubtaskMeta: null,
+  answerSubtaskLoading: false,
+  answerSubtaskState: null,
+  answerSubtaskText: '',
+  answerSubtaskTurns: [],
   ruleDraft: '',
   ruleScopeDraft: 'project',
   confirmResetSessions: false,
@@ -393,36 +403,66 @@ async function openMemoryModalFor(seatId) {
   }
 }
 
-async function openAnswerModalFor(seatId) {
+let answerRequest = 0
+async function openAnswerModalFor(seatId, subtaskDispatchId = null) {
+  const request = ++answerRequest
+  const epoch = scopeEpoch
+  const current = () => request === answerRequest && epoch === scopeEpoch &&
+    ui.activeModal === 'answer' && ui.answerSeatId === seatId && ui.answerSubtaskId === subtaskDispatchId
+  const live = snapshot?.liveSeats.find((s) => s.seat.id === seatId)
+  const previous = ui.answerSeatId === seatId && ui.answerSubtaskId === subtaskDispatchId ? ui.answerSubtaskMeta : null
+  ui.answerSubtaskId = subtaskDispatchId
+  ui.answerSubtaskMeta = subtaskDispatchId
+    ? live?.activeSubtasks?.find((st) => st.dispatchId === subtaskDispatchId) || previous : null
+  ui.answerSubtaskLoading = Boolean(subtaskDispatchId)
+  ui.answerSubtaskState = null
+  ui.answerSubtaskText = ''
+  ui.answerSubtaskTurns = []
   selectSeat(seatId)
   ui.answerSeatId = seatId
   ui.activeModal = 'answer'
   ui.activeDrawer = null
   ui.emptyDeskMenu = null
   ui.projectMenuOpen = false
-  ui.answerLoading = true
+  ui.answerLoading = !subtaskDispatchId
   ui.answerText = ''
   ui.answerTurns = []
   renderDynamic()
 
-  const epoch = scopeEpoch
   try {
+    if (subtaskDispatchId) {
+      const out = await req('studio.readSubtaskOutput', { seatId, dispatchId: subtaskDispatchId }).catch(() => null)
+      if (!current()) return
+      ui.answerSubtaskState = out?.state ?? null
+      ui.answerSubtaskText = out?.text || '暂时无法读取子任务进度，请稍后刷新。'
+      ui.answerSubtaskTurns = Array.isArray(out?.turns) ? out.turns : []
+      if (out?.ok) {
+        ui.answerSubtaskMeta = { ...ui.answerSubtaskMeta, dispatchId: subtaskDispatchId,
+          title: out.title || ui.answerSubtaskMeta?.title, agent: out.agent || ui.answerSubtaskMeta?.agent }
+      }
+      return
+    }
     const [outRes, nextSnap] = await Promise.all([
       req('studio.readEmployeeOutput', { seatId }).catch(() => null),
       req('studio.markReplyRead', { seatId }).catch(() => null)
     ])
-    if (epoch !== scopeEpoch || ui.answerSeatId !== seatId) return
+    if (!current()) return
     if (nextSnap) snapshot = nextSnap
     const ls = snapshot?.liveSeats.find((s) => s.seat.id === seatId)
     ui.answerText =
       outRes?.ok && outRes.text ? outRes.text : ls?.lastOutputFull || ls?.lastOutputPreview || ''
     ui.answerTurns = Array.isArray(outRes?.turns) ? outRes.turns : []
   } finally {
-    if (epoch !== scopeEpoch || ui.answerSeatId !== seatId) return
+    if (!current()) return
     ui.answerLoading = false
-    renderDynamic()
+    ui.answerSubtaskLoading = false
+    applySurgicalLiveUpdate()
     const scrollEl = document.getElementById('answer-modal-scroll')
-    if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight
+    const selected = snapshot?.liveSeats.find((s) => s.seat.id === seatId)
+    if (scrollEl && selected) {
+      scrollEl.innerHTML = renderAnswerThread(selected, ui)
+      scrollEl.scrollTop = scrollEl.scrollHeight
+    }
   }
 }
 
@@ -476,6 +516,8 @@ function getStageStatusText(snap) {
   const approval = snap.liveSeats.filter((s) => s.liveStatus === 'approval').length
   const parts = [`${total} 在岗`]
   if (busy > 0) parts.push(`${busy} 处理中`)
+  const tasks = snap.liveSeats.reduce((n, ls) => n + (ls.activeSubtaskCount || 0), 0)
+  if (tasks) parts.push(`${tasks} 个子任务`)
   if (replied > 0) parts.push(`${replied} 已回复`)
   if (approval > 0) parts.push(`${approval} 待审批`)
   return parts.join(' · ')
@@ -593,10 +635,10 @@ function ensureShell() {
 }
 
 function bindLiveStripActions(selected) {
-  rootEl.querySelectorAll('[data-watch-seat]').forEach((btn) => {
+  rootEl.querySelectorAll('[data-watch-seat], [data-watch-subtask]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation()
-      void openAnswerModalFor(btn.dataset.watchSeat)
+      void openAnswerModalFor(btn.dataset.watchSeat, btn.dataset.watchSubtask || null)
     }
   })
   rootEl.querySelectorAll('[data-goto-seat]').forEach((btn) => {
@@ -677,6 +719,8 @@ function applySurgicalLiveUpdate() {
     badgeEl.style.display = unread > 0 ? '' : 'none'
   }
   const kpiUnreadEl = document.getElementById('meeting-kpi-unread')
+  const kpiWorking = document.getElementById('meeting-kpi-working')
+  if (kpiWorking) kpiWorking.textContent = meetingWorkingText(snap.liveSeats)
   if (kpiUnreadEl) {
     const unread = snap.meetingUnreadCount || 0
     kpiUnreadEl.textContent = `${unread} 待处理`
@@ -733,11 +777,17 @@ function applySurgicalLiveUpdate() {
                 : '#b5a898'
       ind.innerHTML =
         ls.liveStatus === 'working'
-          ? '<span class="spin-ring" style="width:10px;height:10px;border-width:1.6px;"></span>'
+          ? renderSeatWorking(ls)
           : `<span class="status-dot" style="background:${dotCol}"></span>`
     }
   })
 
+  const tabs = document.getElementById('answer-tabs-slot')
+  if (tabs && ui.activeModal === 'answer') {
+    const offset = tabs.firstElementChild?.scrollLeft || 0
+    tabs.innerHTML = renderAnswerTabs(byId.get(ui.answerSeatId), ui)
+    if (tabs.firstElementChild) tabs.firstElementChild.scrollLeft = offset
+  }
   bindLiveStripActions(selected)
 }
 
@@ -2093,7 +2143,15 @@ function bindAnswerModalEvents() {
   if (ui.activeModal !== 'answer' || !ui.answerSeatId) return
   const seatId = ui.answerSeatId
   const refBtn = document.getElementById('btn-answer-refresh')
-  if (refBtn) refBtn.onclick = () => void openAnswerModalFor(seatId)
+  if (refBtn) refBtn.onclick = () => void openAnswerModalFor(seatId, ui.answerSubtaskId)
+  const tabs = document.getElementById('answer-tabs-slot')
+  if (tabs) {
+    tabs.onclick = (e) => {
+      const btn = e.target.closest('[data-answer-tab]')
+      if (btn) void openAnswerModalFor(seatId, btn.dataset.answerTab || null)
+    }
+    tabs.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
 
   const gotoBtn = document.getElementById('btn-answer-goto')
   if (gotoBtn) {

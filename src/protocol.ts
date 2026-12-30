@@ -270,7 +270,26 @@ export type ProjectSummary = {
 
 export type LiveSeatStatus = 'working' | 'replied' | 'approval' | 'done' | 'meta' | 'idle'
 
+export type SubtaskWorkerState = 'working' | 'waiting' | 'done' | 'failed'
+
+export type SubtaskWorkerView = {
+  dispatchId: string
+  taskId?: string | null
+  runId?: string | null
+  title: string
+  agent: string | null
+  state: SubtaskWorkerState
+  stateLabel: string
+  workspacePath?: string | null
+  workspaceName?: string | null
+  activityText?: string | null
+  startedAt?: number | null
+  sessionId?: string | null
+}
+
 export type LiveSeatView = {
+  activeSubtasks?: SubtaskWorkerView[]
+  activeSubtaskCount?: number
   busyInOtherScopes?: string[]
   hasProjectMemory?: boolean
   scopedSessionId?: string | null
@@ -518,6 +537,17 @@ declare module 'orca' {
     'studio.handoffOutput': {
       input: { scopeKey?: string | null; fromSeatId: string; summary: string }
       output: { outcome: DispatchOutcome; snapshot: StudioSnapshot }
+    }
+    'studio.readSubtaskOutput': {
+      input: { scopeKey?: string | null; seatId?: string | null; dispatchId: string }
+      output: {
+        ok: boolean
+        state: string | null
+        title?: string | null
+        agent?: string | null
+        text: string
+        turns?: { role: 'user' | 'assistant' | 'tool'; text: string }[]
+      }
     }
     'studio.readEmployeeOutput': {
       input: { scopeKey?: string | null; seatId: string }

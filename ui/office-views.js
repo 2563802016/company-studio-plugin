@@ -245,6 +245,24 @@ function renderSameProjectBusyHint(snap, excludeSeatIds = []) {
   return `<div class="same-project-busy-hint">⚠ ${esc(names)} 正在「${esc(snap.activeScope.workspaceName)}」执行中，并发改同一目录代码请注意文件冲突</div>`
 }
 
+function subtaskDot(st) {
+  const style = st.state === 'waiting' ? 'waiting' : st.state === 'working' ? 'running' : 'settled'
+  return `<span class="subtask-dot ${style}" title="${esc(st.stateLabel)}" aria-label="${esc(st.stateLabel)}"></span>`
+}
+
+function renderSubtaskRows(ls, compact) {
+  if (!ls.activeSubtasks?.length) return ''
+  return `<div class="working-subtasks">${ls.activeSubtasks.map((st) => `
+    <button type="button" class="working-subtask-row" data-watch-subtask="${esc(st.dispatchId)}"
+      data-watch-seat="${esc(ls.seat.id)}" title="${esc([st.title, st.stateLabel, st.activityText].filter(Boolean).join(' · '))}">
+      <span aria-hidden="true">↳</span>${subtaskDot(st)}
+      ${st.agent ? `<span class="subtask-agent truncate">${esc(st.agent)}</span>` : ''}
+      <span class="truncate subtask-title">${esc(st.title)}</span>
+      ${!compact && st.activityText ? `<span class="truncate subtask-activity">· ${esc(st.activityText)}</span>` : ''}
+      <span class="subtask-open">看进程</span>
+    </button>`).join('')}</div>`
+}
+
 export function renderWorkingStrip(liveSeats, compact = false) {
   const working = liveSeats.filter((s) => s.liveStatus === 'working')
   if (working.length === 0) return ''
@@ -252,10 +270,11 @@ export function renderWorkingStrip(liveSeats, compact = false) {
     .map(
       (ls) => `
       <div class="working-card">
+        <div class="working-card-top">
         <div class="working-card-main">
           <span class="spin-ring"></span>
           <div class="truncate">
-            <strong>${esc(ls.seat.name)} 工作中</strong>
+            <strong>${esc(ls.seat.name)} ${ls.activeSubtaskCount ? esc(ls.liveBubbleText) : '工作中'}</strong>
             <span style="opacity:0.82;"> · ${esc(ls.liveActivityText || ls.liveBubbleText)}</span>
           </div>
         </div>
@@ -267,6 +286,8 @@ export function renderWorkingStrip(liveSeats, compact = false) {
               : ''
           }
         </div>
+        </div>
+        ${renderSubtaskRows(ls, compact)}
         <div class="working-bar"></div>
       </div>
     `
@@ -545,7 +566,7 @@ function renderUnifiedSeatPillRow(snap, selected, compact) {
               <span class="seat-live-indicator">
                 ${
                   ls.liveStatus === 'working'
-                    ? '<span class="spin-ring" style="width:10px;height:10px;border-width:1.6px;"></span>'
+                    ? renderSeatWorking(ls)
                     : `<span class="status-dot" style="background:${dotCol}"></span>`
                 }
               </span>
@@ -626,6 +647,11 @@ export function renderHandoffToggleMarkup(id, targetSeats, allLiveSeats, overrid
   return `<button type="button" class="composer-chip handoff-toggle${enabled ? ' active' : ''}"
     id="${esc(id)}" title="${esc(title)}" aria-pressed="${enabled}"${hasWorkflowLink ? '' : ' disabled'}>
     <span class="handoff-dot"></span><span>${esc(label)}</span></button>`
+}
+
+export function renderSeatWorking(ls) {
+  return '<span class="spin-ring" style="width:10px;height:10px;border-width:1.6px;"></span>' +
+    (ls.activeSubtaskCount ? `<span class="seat-subtask-count">${esc(ls.activeSubtaskCount)}</span>` : '')
 }
 
 export function renderMeetingWorkingMarkup(snap, compact = false) {
@@ -840,12 +866,17 @@ export function renderMeetingFeedMarkup(snap, ui, compact = false) {
     .join('')
 }
 
+export function meetingWorkingText(seats) {
+  const count = seats.filter((s) => s.liveStatus === 'working').length
+  const tasks = seats.reduce((sum, s) => sum + (s.activeSubtaskCount || 0), 0)
+  return count ? `● ${count} 工作中${tasks ? ` · ${tasks} 个子任务` : ''}` : ''
+}
+
 export function renderMeetingDock(snap, ui, compact = false) {
   const seats = snap.liveSeats ?? []
   const feed = Array.isArray(snap.state.meetingFeed) ? snap.state.meetingFeed : []
   const filter = ui.meetingFilter || 'all'
   const employeeFilter = ui.meetingEmployeeFilter || ''
-  const workingCount = seats.filter((s) => s.liveStatus === 'working').length
   const unreadCount = snap.meetingUnreadCount || 0
   const botCount = seats.filter((s) => s.isOfficialBot).length
   const activeProjName = snap.activeScope.workspaceName
@@ -881,7 +912,7 @@ export function renderMeetingDock(snap, ui, compact = false) {
             </div>
             ${compact ? `<div class="meeting-room-sub">独立作用域：${esc(activeProjName)} · 员工会话与汇报完全隔离</div>` : ''}
             <div class="meeting-kpis">
-              ${workingCount > 0 ? `<span class="kpi-working">● ${workingCount} 工作中</span>` : ''}
+              <span class="kpi-working" id="meeting-kpi-working">${esc(meetingWorkingText(seats))}</span>
               <span class="${unreadCount > 0 ? 'kpi-unread' : ''}" id="meeting-kpi-unread">${unreadCount} 待处理</span>
               <span>${feed.length} 条动态</span>
               <span>${botCount} 官方 Bots</span>
@@ -1757,6 +1788,45 @@ export function renderMemoryModal(snap, ui) {
   `
 }
 
+export function renderAnswerTabs(ls, ui) {
+  const tasks = [...(ls?.activeSubtasks ?? [])]
+  const id = ui.answerSubtaskId
+  if (!tasks.length && !id) return ''
+  const active = tasks.find((st) => st.dispatchId === id)
+  const selected = active || (id && ui.answerSubtaskMeta)
+  if (!active && selected) {
+    const failed = ui.answerSubtaskState === 'failed'
+    tasks.push({ ...selected, state: failed ? 'failed' : 'done', stateLabel: failed ? '已中止' : '已结束' })
+  }
+  const current = tasks.find((st) => st.dispatchId === id)
+  return `<div class="modal-subtask-tabs">
+    <button type="button" data-answer-tab="" aria-pressed="${!id}">💬 主对话</button>
+    ${tasks.map((st) => `<button type="button" data-answer-tab="${esc(st.dispatchId)}"
+      title="${esc(st.title)}" aria-pressed="${id === st.dispatchId}">${subtaskDot(st)}
+      <span class="truncate">⚙ ${esc(st.agent ? st.agent + ' · ' : '')}${esc(st.title)}</span></button>`).join('')}
+    </div>${current ? `<div class="modal-subtask-status">
+      <strong>${esc(current.stateLabel)}</strong><span>${esc(current.title)}</span>
+      ${current.agent ? `<span class="subtask-agent">${esc(current.agent)}</span>` : ''}
+    </div>` : ''}`
+}
+
+export function renderAnswerThread(ls, ui) {
+  const child = Boolean(ui.answerSubtaskId)
+  const history = child ? ui.answerSubtaskTurns : ui.answerTurns
+  if (child ? ui.answerSubtaskLoading : ui.answerLoading) {
+    return '<div class="empty-hint">正在读取最新对话记录…</div>'
+  }
+  if (!Array.isArray(history) || !history.length) {
+    const text = child ? ui.answerSubtaskText : ui.answerText || ls.lastOutputFull || ls.lastOutputPreview || ''
+    return `<div class="md-content">${renderSafeMarkdown(text)}</div>`
+  }
+  return `<div class="chat-thread">${history.map((t) => {
+    if (t.role === 'user') return `<div class="chat-bubble-user">${esc(t.text)}</div>`
+    if (t.role === 'tool') return `<div class="chat-tool-pill">⚙ 执行工具：${esc(t.text)}</div>`
+    return `<div class="chat-bubble-assistant"><div class="md-content">${renderSafeMarkdown(t.text)}</div></div>`
+  }).join('')}</div>`
+}
+
 export function renderAnswerModal(snap, seatId, ui) {
   const ls = snap.liveSeats.find((s) => s.seat.id === seatId)
   if (!ls) return ''
@@ -1765,10 +1835,7 @@ export function renderAnswerModal(snap, seatId, ui) {
       ? snap.liveSeats.find((s) => s.seat.id === ls.seat.nextSeatId) ?? null
       : null
   const activeProjName = snap.activeScope.workspaceName
-  const turns = Array.isArray(ui.answerTurns) && ui.answerTurns.length > 0 ? ui.answerTurns : null
-  const bodyText = ui.answerLoading
-    ? ''
-    : ui.answerText || ls.lastOutputFull || ls.lastOutputPreview || ''
+  const child = Boolean(ui.answerSubtaskId)
 
   return `
     <div class="modal-backdrop" id="modal-backdrop">
@@ -1787,29 +1854,8 @@ export function renderAnswerModal(snap, seatId, ui) {
             <button type="button" class="icon-btn" id="btn-close-modal">×</button>
           </div>
         </div>
-        <div class="modal-body" id="answer-modal-scroll">
-          ${
-            ui.answerLoading
-              ? '<div class="empty-hint">正在读取最新对话记录…</div>'
-              : turns
-                ? `
-              <div class="chat-thread">
-                ${turns
-                  .map((t) => {
-                    if (t.role === 'user') {
-                      return `<div class="chat-bubble-user">${esc(t.text)}</div>`
-                    }
-                    if (t.role === 'tool') {
-                      return `<div class="chat-tool-pill">⚙ 执行工具：${esc(t.text)}</div>`
-                    }
-                    return `<div class="chat-bubble-assistant"><div class="md-content">${renderSafeMarkdown(t.text)}</div></div>`
-                  })
-                  .join('')}
-              </div>
-            `
-                : `<div class="md-content">${renderSafeMarkdown(bodyText)}</div>`
-          }
-        </div>
+        <div id="answer-tabs-slot">${renderAnswerTabs(ls, ui)}</div>
+        <div class="modal-body" id="answer-modal-scroll">${renderAnswerThread(ls, ui)}</div>
         <div class="modal-composer-foot">
           <div class="composer-box" data-composer-box="followup" style="padding:8px 10px 7px;">
             <div class="composer-suggest-anchor" id="suggest-anchor-followup"></div>
@@ -1820,7 +1866,7 @@ export function renderAnswerModal(snap, seatId, ui) {
               id="answer-followup-input"
               rows="2"
               style="min-height:40px;"
-              placeholder="在局内继续追问「${esc(ls.seat.name)}」… 支持 @文件、/技能、粘贴图片或语音输入"
+              placeholder="${child ? '向负责员工发送追问或纠偏指令 → ' : '在局内继续追问'}「${esc(ls.seat.name)}」… 支持 @文件、/技能、粘贴图片或语音输入"
             >${esc(ui.followupDraft)}</textarea>
             <div class="composer-toolbar">
               <div class="composer-tools-left">
@@ -1829,7 +1875,7 @@ export function renderAnswerModal(snap, seatId, ui) {
                 <button type="button" class="composer-icon-btn" data-attach-trigger="followup" title="添加或粘贴图片 (Ctrl+V)">${IMAGE_ATTACH_SVG}</button>
                 <span class="composer-chip">✦ ${esc(ls.modelDisplayLabel)}</span>
                 ${
-                  nextSeat
+                  nextSeat && !child
                     ? `<button type="button" class="pill-btn mint" id="btn-answer-handoff">交给 ${esc(nextSeat.seat.name)} →</button>`
                     : ''
                 }

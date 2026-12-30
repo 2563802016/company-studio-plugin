@@ -5,7 +5,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import type { CompanyState } from './protocol'
-import { type LiveAgentSessionRow, dispatchToOfficialBotScoped, normalizeSessionUuid, toOrcaSessionHandle } from './orca-cli-bridge'
+import {
+  type LiveAgentSessionRow, type BotWorkItemSummary, type OrchestrationWorkerRow,
+  dispatchToOfficialBotScoped, normalizeSessionUuid, toOrcaSessionHandle, extractWorktreePath,
+  parseEndpointSessionUuid, isOrchestrationWorkerActive, parseWorkerTranscript
+} from './orca-cli-bridge'
 import {
   buildProjectMemorySlug,
   installSkillsToHome,
@@ -638,6 +642,7 @@ describe('AI Company Studio worker', () => {
       deactivate: workerMod.deactivate,
       default: async (orca) => {
         const studio = await workerMod.activateStudio(orca, {
+          fetchOrchestrationWorkers: async () => [],
           launchStudioChatViaCli: async ({ prompt }) => {
             prompts.push(prompt)
             return { delivered: true, sessionId: prompts.length === 1 ? sessionId : nextSessionId, detail: '新会话' }
@@ -822,6 +827,23 @@ describe('V5 项目隔离红线', () => {
     const launches: { worktreeSelector: string; prompt: string; id: string }[] = []
     const sent: string[] = []
     const opened: string[] = []
+    const children: OrchestrationWorkerRow[] = []
+    const items: BotWorkItemSummary[] = []
+    const reads: string[] = []
+    const botQueries: string[] = []
+    function child(dispatchId: string, overrides: Partial<OrchestrationWorkerRow> = {},
+      bot: Partial<BotWorkItemSummary> | null = {}) {
+      const w: OrchestrationWorkerRow = {
+        dispatchId, runId: 'run-1', taskId: dispatchId + '-task', workerState: 'ready',
+        dispatchStatus: 'dispatched', terminalState: 'running', coordinatedFrom: null, worktreeId: 'repo::' + a,
+        sessionUuid: null, agent: 'codex', stageDetail: 'input_accepted', stageActivity: 'working',
+        livenessVerdict: 'live', active: true, ...overrides
+      }
+      children.push(w)
+      if (bot) items.push({ dispatchId, id: dispatchId, title: '检查 ' + dispatchId, agent: 'codex',
+        state: 'working', workspace: '项目甲', startedAt: 1, source: { source: 'chat', title: '[项目甲] 派活' }, ...bot })
+      return w
+    }
     const rows: LiveAgentSessionRow[] = [
       { orcaSessionId: 'shared-home', agent: 'codex', title: '员工', workspace: '员工',
         lastAssistantMessage: '绝密主会话', state: 'working', updatedAt: Date.now() + 999999 }
@@ -832,6 +854,16 @@ describe('V5 项目隔离红线', () => {
       deactivate: workerMod.deactivate,
       default: async (orca) => {
         const studio = await workerMod.activateStudio(orca, {
+          fetchOrchestrationWorkers: async () => children.map((w) => ({ ...w })),
+          fetchBotWorkList: async (name) => {
+            botQueries.push(name)
+            return items.map((i) => ({ ...i }))
+          },
+          readWorkerSubtaskOutput: async (dispatchId) => {
+            reads.push(dispatchId)
+            return { ok: true, state: children.find((w) => w.dispatchId === dispatchId)?.active ? 'working' : 'done',
+              text: '输出 ' + dispatchId, turns: [{ role: 'tool', text: 'shell ×3' }] }
+          },
           launchStudioChatViaCli: async ({ worktreeSelector, prompt }) => {
             const id = forcedId || 'orca_session_id:scoped-' + launches.length
             launches.push({ id, prompt, worktreeSelector })
@@ -875,8 +907,157 @@ describe('V5 项目隔离红线', () => {
       await rm(root, { recursive: true, force: true })
     }
     return { a, b, A, B, home, root, worker, host, snap, dispatch, finish, launches, sent, opened,
+      child, children, items, reads, botQueries, rows,
       start, stored, close, poll: () => poll(), force: (id: string) => { forcedId = id } }
   }
+
+  test('V5.2 并行子任务保持工作中，拒绝共享 Home、其他项目路径和来源', async () => {
+    const f = await fixture()
+    try {
+      await f.snap(f.B)
+      await f.poll()
+      assert.deepEqual(f.botQueries, [])
+      const parent = (await f.dispatch(f.A)).outcome.sessionId!
+      f.finish(parent, '已启动 2 个并行子任务')
+      f.child('ctx_sub_2', {}, { startedAt: 2, idle: true })
+      f.child('ctx_sub_1', {}, { progressNote: '正在核对变更', waitsOnBackground: true })
+      f.child('secret_home', {}, { source: { source: 'chat', title: 'Home' } })
+      f.child('secret_b', { worktreeId: 'repo::' + f.b })
+      f.child('secret_other', {}, { source: { source: 'chat', title: '项目乙：派活' } })
+      await f.poll()
+      const a = (await f.snap(f.A)).liveSeats.find((s) => s.seat.id === 'dev')!
+      assert.equal(a.liveStatus, 'working')
+      assert.equal(a.activeSubtaskCount, 2)
+      assert.ok(a.liveBubbleText.includes('2 个子任务'))
+      assert.deepEqual(a.activeSubtasks?.map((t) => [t.title, t.activityText, t.stateLabel]), [
+        ['检查 ctx_sub_1', '正在核对变更', '后台任务运行中'], ['检查 ctx_sub_2', 'shell ×3', '等待确认']
+      ])
+      assert.deepEqual(f.reads, ['ctx_sub_2'])
+      const snapB = await f.snap(f.B)
+      const b = snapB.liveSeats.find((s) => s.seat.id === 'dev')!
+      assert.equal(b.liveStatus, 'idle')
+      assert.equal(b.activeSubtaskCount, 0)
+      assert.deepEqual(b.busyInOtherScopes, ['项目甲'])
+      assert.ok(!JSON.stringify(snapB).includes('ctx_sub_'))
+    } finally { await f.close() }
+  })
+
+  test('V5.2 中间汇报与显式对接均不提前交接，最终回复只派一次', async () => {
+    const f = await fixture()
+    try {
+      const parent = (await f.dispatch(f.A, true)).outcome.sessionId!
+      const first = f.child('ctx_sub_1')
+      const second = f.child('ctx_sub_2')
+      f.finish(parent, '已启动整改子任务\n[[HANDOFF:质检|中途请勿派发]]')
+      await f.poll()
+      first.active = false
+      await f.poll()
+      const interim = await f.snap(f.A)
+      assert.equal(interim.state.meetingFeed?.filter((m) => m.content === '已启动整改子任务').length, 1)
+      assert.equal(interim.liveSeats.find((s) => s.seat.id === 'dev')?.seat.pendingAutoHandoffOverride, true)
+      assert.equal(f.launches.length, 1)
+      second.active = false
+      await f.poll()
+      assert.equal(f.launches.length, 1)
+      f.finish(parent, '整改完成')
+      await f.poll()
+      await f.poll()
+      const after = (await f.snap(f.A)).liveSeats.find((s) => s.seat.id === 'dev')!
+      assert.equal(after.seat.pendingAutoHandoffOverride, null)
+      assert.notEqual(after.liveStatus, 'working')
+      assert.equal(f.launches.length, 2)
+      assert.ok(f.launches[1].prompt.includes('整改完成') && !f.launches[1].prompt.includes('中途请勿派发'))
+    } finally { await f.close() }
+  })
+
+  test('V5.2 子任务进程读取按项目隔离，刚结束的进程只允许原项目刷新', async () => {
+    const f = await fixture()
+    try {
+      const dispatchId = 'ctx_sub_1'
+      const task = f.child(dispatchId, {}, { progressNote: '处理中' })
+      const read = (scopeKey: string) => f.worker.request('studio.readSubtaskOutput', { scopeKey, dispatchId, seatId: 'dev' })
+      await f.poll()
+      const result = await read(f.A)
+      assert.ok(result.ok)
+      assert.equal(result.text, '输出 ctx_sub_1')
+      assert.deepEqual(result.turns, [{ role: 'tool', text: 'shell ×3' }])
+      assert.equal((await read(f.B)).ok, false)
+      task.active = false
+      await f.poll()
+      assert.equal((await read(f.A)).state, 'done')
+      assert.equal((await read(f.B)).ok, false)
+      assert.deepEqual(f.reads, [dispatchId, dispatchId])
+      assert.equal(f.botQueries.length, 1)
+    } finally { await f.close() }
+  })
+
+  test('V5.2 studio-agent 与同批协助任务按会话归属，每轮只抽样四项', async () => {
+    const f = await fixture('studio-agent')
+    try {
+      const parent = (await f.dispatch(f.A, false)).outcome.sessionId!
+      const other = (await f.dispatch(f.B)).outcome.sessionId!
+      f.finish(parent, '已启动检查')
+      f.child('one', { coordinatedFrom: parent, sessionUuid: 'helper' }, null)
+      f.rows.push({ orcaSessionId: 'helper', agent: 'codex', state: 'blocked', title: '等待权限' })
+      for (let i = 0; i < 5; i++) f.child('helper-' + i, {}, null)
+      f.child('other', { coordinatedFrom: other }, null)
+      await f.poll()
+      const a = (await f.snap(f.A)).liveSeats.find((s) => s.seat.id === 'dev')!
+      assert.equal(a.activeSubtaskCount, 6)
+      assert.equal(a.activeSubtasks?.find((s) => s.title === '等待权限')?.state, 'waiting')
+      assert.equal(f.reads.length, 4)
+      await f.poll()
+      assert.equal(new Set(f.reads).size, 6)
+      assert.ok(!f.reads.includes('other'))
+      f.children[0].active = false
+      await f.poll()
+      assert.equal((await f.snap(f.A)).liveSeats.find((s) => s.seat.id === 'dev')?.activeSubtaskCount, 5)
+      for (const child of f.children) child.active = false
+      f.finish(parent, '检查完成\n[[HANDOFF:质检|只汇报老板]]')
+      await f.poll()
+      assert.equal(f.launches.length, 2)
+    } finally { await f.close() }
+  })
+
+  test('V5.2 独立工作树和 Bot 工作目录需要专属聊天，来源更正为 Home 后撤销读取', async () => {
+    const f = await fixture()
+    try {
+      f.child('external', { worktreeId: 'repo::' + path.join(f.root, 'branch') }, { progressNote: '已启动' })
+      f.child('scoped', { worktreeId: f.home }, { progressNote: '进行中' })
+      f.child('unknown', { worktreeId: f.home }, { source: { source: 'chat', title: null } })
+      f.child('wrong', { worktreeId: null }, { workspace: '项目乙' })
+      await f.poll()
+      const dev = (await f.snap(f.A)).liveSeats.find((s) => s.seat.id === 'dev')!
+      assert.equal(dev.activeSubtaskCount, 2)
+      assert.equal(dev.liveStatus, 'working')
+      f.items[0].source = { source: 'chat', title: 'Home' }
+      await f.poll()
+      f.children[0].active = false
+      await f.poll()
+      const res = await f.worker.request('studio.readSubtaskOutput', { scopeKey: f.A, dispatchId: 'external' })
+      assert.equal(res.ok, false)
+      assert.deepEqual(f.reads, [])
+    } finally { await f.close() }
+  })
+
+  test('V5.2 解析工作树、终态、会话和工具步骤', () => {
+    assert.equal(extractWorktreePath('folder:a', [{ addressWorktree: 'folder:a', displayName: '目录', path: '/a' }]), '/a')
+    assert.equal(extractWorktreePath('id::/b', []), '/b')
+    assert.equal(parseEndpointSessionUuid('structured:ABC'), 'abc')
+    assert.equal(isOrchestrationWorkerActive({ projection: { liveness: { verdict: 'exited' } } }), false)
+    assert.equal(isOrchestrationWorkerActive({ dispatchStatus: 'cancelled' }), false)
+    assert.equal(isOrchestrationWorkerActive({ terminalState: 'released' }), false)
+    const parsed = parseWorkerTranscript({ status: { worker: 'ready' }, transcript: { messages: [
+      { role: 'user', blocks: [{ type: 'text', text: '问题' }] },
+      { role: 'assistant', blocks: [{ type: 'tool-call', name: 'shell' }, { type: 'tool-result' }] },
+      { role: 'assistant', blocks: [{ type: 'tool-call', name: 'shell' }, { type: 'tool-call', name: 'read', state: 'running' }] },
+      { role: 'assistant', blocks: [{ type: 'text', text: '进度' }] }
+    ] } })
+    assert.equal(parsed.state, 'working')
+    assert.equal(parsed.turns[1].text, 'shell ×2 · read…')
+    assert.equal(parsed.text, '进度')
+    assert.equal(parseWorkerTranscript({ projection: { stage: { detail: 'settled' } } }).state, 'done')
+  })
 
   for (const kind of ['orca-bot', 'studio-agent'] as const) {
     test(kind + ' 同员工双项目并发、精确轮询、单次交接与续聊互不干扰', async () => {

@@ -86,6 +86,9 @@ function buildCleanCliEnv(): NodeJS.ProcessEnv {
   delete env.ELECTRON_RUN_AS_NODE
   delete env.BUN_BE_BUN
   delete env.BUN_OPTIONS
+  delete env.ORCA_TERMINAL_HANDLE
+  delete env.ORCA_AGENT_SESSION_ID
+  delete env.ORCA_SESSION_ID
   if (!env.ORCA_USER_DATA_PATH && process.platform === 'win32') {
     const appData = env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
     env.ORCA_USER_DATA_PATH = path.join(appData, 'orca')
@@ -648,6 +651,158 @@ export async function readAgentSessionOutput(
         : '员工正在思考或尚未输出回复，请稍后刷新查看。',
     turns
   }
+}
+
+export type OrchestrationWorkerRow = {
+  dispatchId: string
+  taskId: string | null
+  runId: string | null
+  workerState: string
+  dispatchStatus: string
+  terminalState: string | null
+  coordinatedFrom: string | null
+  worktreeId: string | null
+  sessionUuid: string | null
+  agent: string | null
+  stageDetail: string | null
+  stageActivity: string | null
+  livenessVerdict: string | null
+  active: boolean
+  createdAt?: number | null
+}
+
+export type BotWorkItemSummary = {
+  id: string
+  title: string
+  agent: string | null
+  state: string | null
+  idle?: boolean
+  waitsOnBackground?: boolean
+  progressNote?: string | null
+  progressUpdatedAt?: number | null
+  dispatchId: string
+  workspace: string | null
+  startedAt: number | null
+  source: { source: string; title: string | null }
+}
+
+export function extractWorktreePath(id: string | null | undefined, worktrees: readonly WorktreePsEntry[]) {
+  if (!id) return null
+  const sep = id.indexOf('::')
+  if (sep >= 0) return id.slice(sep + 2) || null
+  const match = worktrees.find((w) => w.addressWorktree === id || w.worktreeId === id ||
+    (id.startsWith('folder:') && w.worktreeId === id.slice(7)))
+  return match?.path || (path.win32.isAbsolute(id) || path.posix.isAbsolute(id) ? id : null)
+}
+
+export function parseEndpointSessionUuid(endpoint?: string | null) {
+  return endpoint?.startsWith('structured:') ? normalizeSessionUuid(endpoint.slice(11)) : null
+}
+
+type WorkerProjection = {
+  stage?: { worker?: string; dispatch?: string; detail?: string; activity?: string }
+  liveness?: { verdict?: string }
+  provider?: { id?: string }
+  workspace?: { id?: string }
+  outcome?: string
+}
+type RawWorker = Partial<OrchestrationWorkerRow> & {
+  resource?: { worktreeId?: string; endpointIncarnation?: string }
+  projection?: WorkerProjection
+}
+const SETTLED = new Set(['succeeded', 'completed', 'failed', 'stopped', 'abandoned', 'cancelled'])
+
+export function isOrchestrationWorkerActive(raw: RawWorker) {
+  const stage = raw.projection?.stage
+  return (stage?.detail ?? raw.stageDetail) !== 'settled' &&
+    !SETTLED.has(raw.dispatchStatus || stage?.dispatch || '') &&
+    !SETTLED.has(raw.workerState || stage?.worker || '') &&
+    (raw.projection?.liveness?.verdict ?? raw.livenessVerdict) !== 'exited' && raw.terminalState !== 'released'
+}
+
+export async function fetchOrchestrationWorkers(limit = 40): Promise<OrchestrationWorkerRow[]> {
+  const res = await runOrcaJson<{ workers?: RawWorker[] }>(
+    ['orchestration', 'worker-list', '--environment', 'local', '--full', '--limit', String(limit)], 15000)
+  if (!res.ok) throw new Error(res.error)
+  return (res.data.workers ?? []).filter((w) => w.dispatchId).map((w) => ({
+    dispatchId: w.dispatchId!, taskId: w.taskId ?? null, runId: w.runId ?? null,
+    workerState: w.workerState || w.projection?.stage?.worker || '',
+    dispatchStatus: w.dispatchStatus || w.projection?.stage?.dispatch || '',
+    terminalState: w.terminalState ?? null, coordinatedFrom: w.coordinatedFrom ?? null,
+    worktreeId: w.resource?.worktreeId || w.projection?.workspace?.id || null,
+    sessionUuid: parseEndpointSessionUuid(w.resource?.endpointIncarnation),
+    agent: w.projection?.provider?.id || w.agent || null,
+    stageDetail: w.projection?.stage?.detail ?? null, stageActivity: w.projection?.stage?.activity ?? null,
+    livenessVerdict: w.projection?.liveness?.verdict ?? null,
+    active: isOrchestrationWorkerActive(w), createdAt: w.createdAt ?? null
+  }))
+}
+
+export async function fetchBotWorkList(botName: string): Promise<BotWorkItemSummary[]> {
+  const res = await runOrcaJson<{ items?: BotWorkItemSummary[] }>(['bot', 'work', 'list', '--bot', botName], 12000)
+  if (!res.ok) throw new Error(res.error)
+  return res.data.items ?? []
+}
+
+type WorkerTranscript = {
+  status?: { worker?: string; terminal?: string; liveness?: string }
+  projection?: WorkerProjection
+  transcript?: { messages?: { role?: string; blocks?: {
+    type: string; name?: string; state?: string; text?: string; callId?: string
+  }[] }[] }
+}
+
+export function parseWorkerTranscript(data: WorkerTranscript) {
+  const { projection, status } = data
+  const stage = projection?.stage
+  const states = [status?.worker, stage?.worker, stage?.dispatch, stage?.activity, stage?.detail, projection?.outcome]
+  const active = isOrchestrationWorkerActive({ projection, workerState: status?.worker,
+    terminalState: status?.terminal, livenessVerdict: status?.liveness })
+  const state = states.some((s) => s && ['failed', 'stopped', 'abandoned', 'cancelled'].includes(s)) ? 'failed'
+    : !active || states.some((s) => s === 'done' || s === 'completed' || s === 'succeeded') ? 'done'
+    : states.some((s) => s === 'waiting' || s === 'blocked' || s === 'idle') ? 'waiting' : 'working'
+  const turns: SessionChatTurn[] = []
+  const tools = new Map<string, number>()
+  const flush = () => {
+    if (!tools.size) return
+    turns.push({ role: 'tool', text: [...tools].map(([name, n]) => n > 1 ? `${name} ×${n}` : name).join(' · ') })
+    tools.clear()
+  }
+  const messages = data.transcript?.messages ?? []
+  const finished = new Set(messages.flatMap((m) => (m.blocks ?? [])
+    .filter((b) => b.type === 'tool-result' && b.callId).map((b) => b.callId)))
+  let latest = ''
+  for (const msg of messages) {
+    for (const block of msg.blocks ?? []) {
+      if (block.type === 'tool-call' && block.name) {
+        const name = block.name + (block.state === 'running' && !finished.has(block.callId) ? '…' : '')
+        tools.set(name, (tools.get(name) ?? 0) + 1)
+      } else if (block.type === 'text' && block.text?.trim() && (msg.role === 'assistant' || msg.role === 'user')) {
+        flush()
+        const text = block.text.trim()
+        turns.push({ role: msg.role, text })
+        if (msg.role === 'assistant') latest = text
+      }
+    }
+  }
+  flush()
+  const step = turns.filter((t) => t.role === 'tool').at(-1)?.text
+  const hint = state === 'working' ? '子任务正在运行，尚未输出最终答复…'
+    : state === 'waiting' ? '子任务正在等待确认' : state === 'failed' ? '子任务已中止' : '子任务已结束'
+  return { ok: true, state, text: latest || hint + (step ? `\n近期操作：${step}` : ''), turns }
+}
+
+export async function readWorkerSubtaskOutput(dispatchId: string, sessionUuid?: string | null):
+    Promise<{ ok: boolean; state: string | null; text: string; turns: SessionChatTurn[] }> {
+  const res = await runOrcaJson<WorkerTranscript>(
+    ['orchestration', 'worker-read', '--environment', 'local', '--dispatch', dispatchId, '--limit', '16'], 15000)
+  const output = res.ok ? parseWorkerTranscript(res.data)
+    : { ok: false, state: null, text: `读取子任务失败：${res.error}`, turns: [] }
+  if (sessionUuid && !output.turns.length) {
+    const fallback = await readAgentSessionOutput(sessionUuid)
+    if (fallback.ok && (fallback.turns.length || !output.ok)) return fallback
+  }
+  return output
 }
 
 export type LiveAgentSessionRow = {

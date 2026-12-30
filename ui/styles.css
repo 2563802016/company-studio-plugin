@@ -1922,9 +1922,9 @@ button {
   position: relative;
   overflow: hidden;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
   padding: 9px 12px;
   border-radius: 13px;
   background: linear-gradient(135deg, rgba(14, 165, 233, 0.11), rgba(240, 249, 255, 0.92));
@@ -1932,6 +1932,96 @@ button {
   color: #0c4a6e;
   font-size: 12px;
 }
+
+.working-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.working-subtasks {
+  margin-left: 6px;
+  padding-left: 8px;
+  border-left: 1px solid #bae6fd;
+  max-height: 170px;
+  overflow-y: auto;
+}
+
+.working-subtask-row,
+.modal-subtask-tabs button,
+.modal-subtask-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: #075985;
+  font-size: 11.5px;
+}
+
+.working-subtask-row {
+  width: 100%;
+  padding: 4px;
+  border-radius: 7px;
+  text-align: left;
+}
+
+.working-subtask-row:hover,
+.modal-subtask-tabs button:hover,
+.modal-subtask-tabs button[aria-pressed="true"] {
+  background: #e0f2fe;
+}
+
+.subtask-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+
+.subtask-dot.running {
+  background: #0ea5e9;
+  animation: studio-pulse-ring 1.5s infinite;
+}
+
+.subtask-dot.waiting { background: #d98824; }
+.subtask-title { min-width: 0; font-weight: 600; }
+.subtask-activity { min-width: 0; flex: 1 2 40%; color: #476981; }
+.subtask-agent, .subtask-open, .modal-subtask-status strong {
+  flex: none;
+  background: #e0f2fe;
+  border-radius: 9px;
+  font-size: 10.5px;
+  padding: 2px 6px;
+}
+.subtask-agent { max-width: 85px; overflow-wrap: anywhere; }
+.subtask-open { margin-left: auto; background: #fff; border: 1px solid #bae6fd; }
+.seat-subtask-count { margin-left: 3px; font-size: 10px; }
+.sidebar-mode .emp-bubble.working { max-width: 108px; }
+.kpi-working:empty, #answer-tabs-slot:empty { display: none; }
+
+.modal-subtask-tabs {
+  display: flex;
+  gap: 5px;
+  padding: 8px 14px;
+  overflow-x: auto;
+}
+.modal-subtask-tabs button {
+  flex: none;
+  max-width: 205px;
+  border-radius: 12px;
+  padding: 5px 9px;
+}
+.modal-subtask-status {
+  padding: 4px 16px 10px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  max-height: 88px;
+  overflow-y: auto;
+}
+.modal-subtask-status .subtask-agent { margin-left: auto; }
 
 .working-card-main {
   display: flex;

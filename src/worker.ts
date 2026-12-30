@@ -18,6 +18,7 @@ import type {
   InstalledAgentCatalog,
   LiveSeatStatus,
   LiveSeatView,
+  SubtaskWorkerView,
   MeetingMessage,
   OfficialBotInfo,
   ProjectSummary,
@@ -42,6 +43,12 @@ import {
   dispatchToOfficialBotScoped,
   dispatchToOfficialBotHomeChat,
   fetchAgentCatalog,
+  extractWorktreePath,
+  fetchBotWorkList,
+  fetchOrchestrationWorkers,
+  readWorkerSubtaskOutput,
+  type BotWorkItemSummary,
+  type OrchestrationWorkerRow,
   fetchOfficialBotChatBySessionId,
   fetchOfficialBots,
   fetchRunningAgentSessions,
@@ -559,6 +566,9 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   openOfficialBotChat?: typeof openOfficialBotChat
   fetchOfficialBotChatBySessionId?: typeof fetchOfficialBotChatBySessionId
   readAgentSessionOutput?: typeof readAgentSessionOutput
+  fetchOrchestrationWorkers?: typeof fetchOrchestrationWorkers
+  fetchBotWorkList?: typeof fetchBotWorkList
+  readWorkerSubtaskOutput?: typeof readWorkerSubtaskOutput
 }) {
   setCliLogger((msg) => orca.log(msg))
   const voiceManager = new StudioVoiceManager()
@@ -589,6 +599,26 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   let cachedBots: OfficialBotInfo[] = []
   let cachedCatalog: InstalledAgentCatalog[] = []
   let cachedSessions: LiveAgentSessionRow[] = []
+  let cachedWorkers: OrchestrationWorkerRow[] = []
+  let cachedBotWorkByBot = new Map<string, BotWorkItemSummary[]>()
+  let knownScopes = new Map<string, ProjectScopeMeta>()
+  const subtaskActivityByDispatch = new Map<string, string>()
+  type SeenSubtask = SubtaskWorkerView & { seatId: string }
+  const seenSubtasksByScope = new Map<string, Map<string, SeenSubtask>>()
+  const lastSubtaskSig = new Map<string, string>()
+  const awaitingParentUntil = new Map<string, number>()
+  let subtaskTail = Promise.resolve()
+  // Shared by all projects, manual refreshes and modal reads on this host.
+  function serialSubtaskCli<T>(work: () => Promise<T>) {
+    const job = subtaskTail.then(work)
+    subtaskTail = job.then(() => {}, () => {})
+    return job
+  }
+  const readSubtask = (st: SubtaskWorkerView) => serialSubtaskCli(() =>
+    (sessions.readWorkerSubtaskOutput ?? readWorkerSubtaskOutput)(st.dispatchId, st.sessionId))
+  let workerListAvailable = true
+  const unavailableBots = new Set<string>()
+  let pollGraceUntil = 0
   let cliWarning: string | null = null
   let lastCliFetchAt = 0
   let inflightCliRefresh: Promise<void> | null = null
@@ -645,6 +675,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         sessionOwnerIndex.delete(uuid)
       }
       previousSessionState.delete(uuid)
+      awaitingParentUntil.delete(uuid)
     }
     rt.sessionId = null
     rt.sessionCreatedAt = null
@@ -834,11 +865,23 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     return changed
   }
 
-  async function pollScope(scopeKey: string, manual = false) {
+  let sampleOffset = 0
+  function pickSamples(keys: string[]) {
+    const noted = new Set([...cachedBotWorkByBot.values()].flatMap((items) =>
+      items.filter((item) => item.progressNote?.trim()).map((item) => item.dispatchId)))
+    const ids = keys.flatMap((key) => [...resolveActiveSubtasksForScope(key).values()].flat()
+      .map((t) => t.dispatchId).filter((id) => !noted.has(id)))
+    const start = sampleOffset % (ids.length || 1)
+    sampleOffset = start + 4
+    return new Set([...ids.slice(start), ...ids.slice(0, start)].slice(0, 4))
+  }
+
+  async function pollScope(scopeKey: string, manual = false, samples = pickSamples([scopeKey])) {
     const scope = company.scopes[scopeKey]
+    const subtasksBySeat = resolveActiveSubtasksForScope(scopeKey)
     const state = projectState(scopeKey)
     let stateWithFeed = state
-    let anyBusy = false
+    let anyBusy = subtasksBySeat.size > 0
     let addedCount = 0
     let changed = false
     const autoHandoffQueue: {
@@ -850,10 +893,30 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       explicit: boolean
     }[] = []
     for (const seat of state.seats) {
+      const seatSubtasks = subtasksBySeat.get(seat.id) ?? []
+      for (const st of seatSubtasks) {
+        if (!samples.delete(st.dispatchId)) continue
+        const output = await readSubtask(st).catch(() => null)
+        if (!output?.ok) continue
+        const latest = output.turns.filter((t) => t.role !== 'user').at(-1)?.text || output.text
+        const note = latest.replace(/\s+/g, ' ').trim().slice(0, 110)
+        if (note && note !== subtaskActivityByDispatch.get(st.dispatchId)) {
+          subtaskActivityByDispatch.set(st.dispatchId, note)
+          st.activityText = note
+          changed = true
+        }
+      }
       const rt = scope.seatRuntime[seat.id]
       const id = rt?.sessionId
       if (!id || !canUseSessionForScope(id, scopeKey, seat.id)) continue
       const uuid = normalizeSessionUuid(id)!
+      if (seatSubtasks.length) awaitingParentUntil.set(uuid, Date.now() + 90000)
+      if ((awaitingParentUntil.get(uuid) ?? 0) > Date.now()) anyBusy = true
+      else awaitingParentUntil.delete(uuid)
+      if (!workerListAvailable || (seat.botName && unavailableBots.has(seat.botName))) {
+        anyBusy = true
+        continue
+      }
       const key = runtimeKey(scopeKey, seat.id)
       const session = findSessionForScopedSeat(scopeKey, seat.id, rt)
       const prev = previousSessionState.get(uuid)
@@ -884,7 +947,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         replyText = (assistant || session.lastAssistantMessage || '').trim()
       }
       if (!replyText && seat.bindingKind === 'orca-bot' && seat.botName &&
-          (manual || !session || optimisticWorkingUntil.has(key)) && sessions.fetchOfficialBotChatBySessionId) {
+          (manual || !session || optimisticWorkingUntil.has(key) || (!seatSubtasks.length && awaitingParentUntil.has(uuid))) &&
+          sessions.fetchOfficialBotChatBySessionId) {
         const chat = await sessions.fetchOfficialBotChatBySessionId(seat.botName, id)
         if (chat && !chat.home && normalizeSessionUuid(chat.id) === uuid && chat.lastActivityAt >= since) {
           replyText = chat.lastSaid?.trim() || ''
@@ -919,6 +983,9 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         unread: true,
         decisionState: 'pending'
       })
+      addedCount++
+      if (seatSubtasks.length || resolveActiveSubtasksForScope(scopeKey).has(seat.id)) continue
+      awaitingParentUntil.delete(uuid)
       const queuedTargetIds = new Set<string>()
       if (seat.pendingAutoHandoffOverride !== false) {
         for (const reqHandoff of parsedHandoff.handoffs) {
@@ -950,7 +1017,6 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
           explicit: false
         })
       }
-      addedCount++
     }
     if (addedCount) await saveState(scopeKey, stateWithFeed)
     for (const item of autoHandoffQueue) {
@@ -988,6 +1054,10 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       })
       await saveState(item.scopeKey, stateWithFeed)
     }
+    const sig = JSON.stringify([...subtasksBySeat])
+    if (sig !== (lastSubtaskSig.get(scopeKey) ?? '[]')) changed = true
+    if (subtasksBySeat.size) lastSubtaskSig.set(scopeKey, sig)
+    else lastSubtaskSig.delete(scopeKey)
     return { changed, anyBusy, addedCount }
   }
 
@@ -1000,17 +1070,19 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       if (!keys.length) return
       const revision = company.companyRevision
       const changedScopeKeys = await schedule(null, () => syncCompany(keys[0]))
+      const samples = pickSamples(keys)
       let anyBusy = false
       await Promise.all(keys.map((key) => schedule(key, async () => {
         const scope = company.scopes[key]
-        if (!Object.entries(scope.seatRuntime).some(([id, rt]) => rt.sessionId || optimisticWorkingUntil.has(runtimeKey(key, id)))) return
-        const result = await pollScope(key)
+        if (!resolveActiveSubtasksForScope(key).size && !lastSubtaskSig.has(key) &&
+            !Object.entries(scope.seatRuntime).some(([id, rt]) => rt.sessionId || optimisticWorkingUntil.has(runtimeKey(key, id)))) return
+        const result = await pollScope(key, false, samples)
         if (result.anyBusy) anyBusy = true
         if (result.changed) changedScopeKeys.add(key)
       }).catch((error) => orca.log(`项目轮询失败 ${key}: ${String(error)}`))))
       if (!changedScopeKeys.size && revision !== company.companyRevision) changedScopeKeys.add(keys[0])
       for (const key of changedScopeKeys) await schedule(key, () => broadcastUpdate(false, key))
-      if (!anyBusy && Date.now() > recentDispatchUntil) stopWorkingPoll()
+      if (!anyBusy && Date.now() > pollGraceUntil && !keys.some((key) => resolveActiveSubtasksForScope(key).size)) stopWorkingPoll()
     } finally {
       pollInFlight = false
     }
@@ -1018,7 +1090,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
 
   const ensureWorkingPoll = (graceMs = 0) => {
     if (graceMs > 0) {
-      recentDispatchUntil = Math.max(recentDispatchUntil, Date.now() + graceMs)
+      pollGraceUntil = Math.max(pollGraceUntil, Date.now() + graceMs)
     }
     if (!workingPollTimer) {
       workingPollTimer = setInterval(() => {
@@ -1158,13 +1230,14 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       company.seats = seats
       company.companyRevision++
     }
+    const activeBySeat = resolveActiveSubtasksForScope(scopeKey)
     for (const seat of next.seats) {
       const previous = scope.seatRuntime[seat.id]
       // Session handles can only be changed by recordDelivery or explicit reset/model-switch, never by a profile edit.
       const rt = runtimeOf(seat, previous)
       rt.sessionId = previous?.sessionId ?? null
       rt.activeHandoffFromSeatId =
-        rt.hasUnreadReply || working(scopeKey, seat.id) ? (previous?.activeHandoffFromSeatId ?? null) : null
+        rt.hasUnreadReply || working(scopeKey, seat.id, activeBySeat) ? (previous?.activeHandoffFromSeatId ?? null) : null
       scope.seatRuntime[seat.id] = rt
       const projectRules = (seat.rules ?? [])
         .filter((r) => r.ruleScope === 'project')
@@ -1177,6 +1250,36 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     scope.updatedAt = company.updatedAt = Date.now()
     await persist()
     return projectState(scopeKey)
+  }
+
+  const activeBotItem = (item: BotWorkItemSummary) => item.state === 'working' || item.state === 'unverifiable'
+
+  async function refreshSubtasks(workers: OrchestrationWorkerRow[]) {
+    const items = new Map<string, BotWorkItemSummary[]>()
+    const failed = new Set<string>()
+    const byDispatch = new Map(workers.map((w) => [w.dispatchId, w]))
+    const needAll = workers.some((w) => w.active) || Date.now() < recentDispatchUntil
+    const names = new Set(company.seats.filter((s) => s.bindingKind === 'orca-bot' && s.botName).map((s) => s.botName!))
+    for (const name of names) {
+      const previous = cachedBotWorkByBot.get(name) ?? []
+      // Confirm work omitted from the bounded worker list, but never re-query settled dispatches.
+      if (!needAll && !previous.some((i) => activeBotItem(i) && !byDispatch.has(i.dispatchId))) continue
+      try {
+        items.set(name, await serialSubtaskCli(() => (sessions.fetchBotWorkList ?? fetchBotWorkList)(name)))
+      } catch {
+        failed.add(name)
+        items.set(name, previous)
+      }
+    }
+    cachedWorkers = workers
+    cachedBotWorkByBot = items
+    unavailableBots.clear()
+    for (const name of failed) unavailableBots.add(name)
+    const active = new Set(workers.filter((w) => w.active).map((w) => w.dispatchId))
+    for (const rows of items.values()) {
+      for (const item of rows) if (activeBotItem(item) && !byDispatch.has(item.dispatchId)) active.add(item.dispatchId)
+    }
+    for (const id of subtaskActivityByDispatch.keys()) if (!active.has(id)) subtaskActivityByDispatch.delete(id)
   }
 
   async function refreshCliData(force = false): Promise<void> {
@@ -1194,6 +1297,15 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       const botsRes = await sessions.fetchOfficialBots?.(worktrees) ?? { bots: [], warning: null }
       const catRes = await sessions.fetchAgentCatalog?.() ?? { catalog: [], warning: null }
       const runningSessions = await sessions.fetchRunningAgentSessions()
+      try {
+        const workers = await serialSubtaskCli(sessions.fetchOrchestrationWorkers ?? fetchOrchestrationWorkers)
+        if (company) await refreshSubtasks(workers)
+        else cachedWorkers = workers
+        workerListAvailable = true
+      } catch {
+        // An unavailable CLI is not evidence that previously running children have settled.
+        workerListAvailable = false
+      }
       cachedWorktrees = worktrees
       if (botsRes.bots.length > 0 || !botsRes.warning) {
         cachedBots = botsRes.bots
@@ -1204,7 +1316,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         cachedCatalog = catRes.catalog
       }
       cachedSessions = runningSessions
-      cliWarning = catRes.warning || botsRes.warning
+      cliWarning = catRes.warning || botsRes.warning ||
+        (!workerListAvailable || unavailableBots.size ? '子任务状态暂时不可用，等待重新同步' : null)
       lastCliFetchAt = Date.now()
     })().finally(() => {
       inflightCliRefresh = null
@@ -1260,6 +1373,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     } else if (liveSeats.length > 0) {
       text = `公司大厅 (${liveSeats.length})`
     }
+    const taskCount = liveSeats.reduce((total, s) => total + (s.activeSubtaskCount || 0), 0)
+    if (taskCount) text += ` · ${taskCount} 个子任务`
     const activeLines = scopes
       .filter((s) => s.workingCount > 0 || s.unreadCount > 0)
       .map((s) => {
@@ -1276,11 +1391,134 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       .catch(() => {})
   }
 
-  function working(scopeKey: string, seatId: string) {
+  function resolveActiveSubtasksForScope(scopeKey: string) {
+    const result = new Map<string, SubtaskWorkerView[]>()
+    const scope = company.scopes[scopeKey]
+    if (!scope || !usable(scope.meta) || (!cachedWorkers.some((w) => w.active) && !cachedBotWorkByBot.size)) return result
+    const scopePath = scope.meta.workspacePath && normalizePathKey(scope.meta.workspacePath)
+    const scopeName = (scope.meta.workspaceName || '').trim().toLowerCase()
+    const others = new Map(knownScopes)
+    for (const { meta } of Object.values(company.scopes)) others.set(meta.scopeKey, meta)
+    others.delete(scopeKey)
+    const otherPaths = [...others.values()].flatMap((m) => m.workspacePath ? [normalizePathKey(m.workspacePath)] : [])
+    const otherNames = [...others.values()].map((m) => (m.workspaceName || '').trim().toLowerCase()).filter(Boolean)
+    const uniqueName = scopeName && !otherNames.includes(scopeName)
+    function sourceTitleMatchesScope(title?: string | null) {
+      const clean = (title || '').trim().toLowerCase().replace(/^\[([^\]]+)\]/, '$1')
+      if (!clean) return 'unknown'
+      if (clean === 'home') return 'home'
+      const matches = (name: string) => clean === name || [' ', ':', '：'].some((c) => clean.startsWith(name + c))
+      if (scopeName && matches(scopeName) && !otherNames.some((n) => n.length > scopeName.length && matches(n))) return 'match'
+      return otherNames.some(matches) ? 'other' : 'unknown'
+    }
+    function workerMatchesScope(w?: OrchestrationWorkerRow, item?: BotWorkItemSummary, direct = false) {
+      const title = sourceTitleMatchesScope(item?.source?.title)
+      if (title === 'other' || (title === 'home' && !direct)) return false
+      const name = item?.workspace?.trim().toLowerCase()
+      const raw = extractWorktreePath(w?.worktreeId, cachedWorktrees)
+      if (!raw) return Boolean(uniqueName && name === scopeName && title !== 'home')
+      if (isBotHomeWorkspace({ path: raw, id: w?.worktreeId })) return Boolean(uniqueName && title === 'match')
+      const wp = normalizePathKey(raw)
+      const contains = (p: string) => wp === p || wp.startsWith(p + '/')
+      // Nested projects belong to the most specific known root.
+      if (scopePath && contains(scopePath)) return !otherPaths.some((p) => p.length >= scopePath.length && contains(p))
+      if (otherPaths.some(contains)) return false
+      return Boolean(uniqueName && name === scopeName && title === 'match')
+    }
+
+    const workers = new Map(cachedWorkers.map((w) => [w.dispatchId, w]))
+    const endpoints = new Map(cachedSessions.map((s) => [normalizeSessionUuid(s.orcaSessionId), s]))
+    const seen = seenSubtasksByScope.get(scopeKey) ?? new Map<string, SeenSubtask>()
+    const ownedRunIds = new Map<string, string>()
+    const assigned = new Set<string>()
+    const botDispatches = new Set<string>()
+    function coordinator(w?: OrchestrationWorkerRow) {
+      const raw = String(w?.coordinatedFrom || '')
+      const id = normalizeSessionUuid(raw.match(/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i)?.[0] ||
+        raw.replace(/^structured:/, ''))
+      if (!id) return null
+      const owner = sessionOwnerIndex.get(id)
+      if (owner) {
+        if (owner.scopeKey !== scopeKey || normalizeSessionUuid(scope.seatRuntime[owner.seatId]?.sessionId) !== id ||
+            !canUseSessionForScope(id, scopeKey, owner.seatId)) return false
+        return owner.seatId
+      }
+      const source = sourceTitleMatchesScope(endpoints.get(id)?.title)
+      if (id === 'home' || source === 'home' || source === 'other') return false
+      return null
+    }
+    function add(seatId: string, w?: OrchestrationWorkerRow, item?: BotWorkItemSummary) {
+      const dispatchId = w?.dispatchId || item!.dispatchId
+      if (assigned.has(dispatchId)) return
+      assigned.add(dispatchId)
+      if (w?.runId) ownedRunIds.set(w.runId, seatId)
+      const session = w?.sessionUuid ? endpoints.get(normalizeSessionUuid(w.sessionUuid)) : undefined
+      const waiting = item?.idle || session?.state === 'waiting' || session?.state === 'blocked'
+      const st: SubtaskWorkerView = {
+        dispatchId, taskId: w?.taskId ?? null, runId: w?.runId ?? null, sessionId: w?.sessionUuid ?? null,
+        title: item?.title || session?.title || w?.taskId || '协助子任务',
+        agent: item?.agent || session?.agent || w?.agent || null,
+        state: waiting ? 'waiting' : 'working',
+        stateLabel: waiting ? '等待确认' : item?.waitsOnBackground ? '后台任务运行中' : '运行中',
+        workspacePath: extractWorktreePath(w?.worktreeId, cachedWorktrees),
+        workspaceName: item?.workspace || scope.meta.workspaceName,
+        startedAt: item?.startedAt ?? w?.createdAt ?? null,
+        activityText: item?.progressNote?.trim() || subtaskActivityByDispatch.get(dispatchId) ||
+          session?.lastAssistantMessage?.trim().split(/\r?\n/)[0].slice(0, 110) || null
+      }
+      const rows = result.get(seatId) ?? []
+      rows.push(st)
+      result.set(seatId, rows)
+      seen.delete(dispatchId)
+      seen.set(dispatchId, { ...st, seatId })
+      if (seen.size > 40) seen.delete(seen.keys().next().value!)
+    }
+    // Never let a rejected Bot item re-enter through a weaker coordinator or run match.
+    for (const seat of company.seats) {
+      if (seat.bindingKind !== 'orca-bot' || !seat.botName) continue
+      for (const item of cachedBotWorkByBot.get(seat.botName) ?? []) {
+        if (!item.dispatchId) continue
+        botDispatches.add(item.dispatchId)
+        const w = workers.get(item.dispatchId)
+        const owner = coordinator(w)
+        if (owner === false || (owner && owner !== seat.id) || !workerMatchesScope(w, item, owner === seat.id)) {
+          seen.delete(item.dispatchId)
+          continue
+        }
+        if (!(w ? w.active : activeBotItem(item))) continue
+        add(seat.id, w, item)
+      }
+    }
+    const remaining = cachedWorkers.filter((w) => {
+      if (botDispatches.has(w.dispatchId)) return false
+      if (!workerMatchesScope(w) || coordinator(w) === false) {
+        if (w.active) seen.delete(w.dispatchId)
+        return false
+      }
+      return w.active
+    })
+    for (const w of remaining) {
+      const owner = coordinator(w)
+      if (owner) add(owner, w)
+    }
+    for (const w of remaining) {
+      // A helper can outlive the worker that originally established the run's owner.
+      const prior = seen.get(w.dispatchId)
+      const seatId = w.runId && (ownedRunIds.get(w.runId) ||
+        (prior?.runId === w.runId && prior.sessionId === w.sessionUuid && prior.seatId))
+      if (seatId && !assigned.has(w.dispatchId)) add(seatId, w)
+    }
+    for (const rows of result.values()) {
+      rows.sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.dispatchId.localeCompare(b.dispatchId))
+    }
+    seenSubtasksByScope.set(scopeKey, seen)
+    return result
+  }
+
+  function working(scopeKey: string, seatId: string, subtasks = resolveActiveSubtasksForScope(scopeKey)) {
+    if (subtasks.has(seatId) || (optimisticWorkingUntil.get(runtimeKey(scopeKey, seatId)) ?? 0) > Date.now()) return true
     const rt = company.scopes[scopeKey]?.seatRuntime[seatId]
-    if (!rt?.sessionId || !canUseSessionForScope(rt.sessionId, scopeKey, seatId)) return false
-    return findSessionForScopedSeat(scopeKey, seatId, rt)?.state === 'working' ||
-      (optimisticWorkingUntil.get(runtimeKey(scopeKey, seatId)) ?? 0) > Date.now()
+    return findSessionForScopedSeat(scopeKey, seatId, rt)?.state === 'working'
   }
 
   async function buildSnapshot(refreshCli: boolean, scopeKey: string, syncRules = false): Promise<StudioSnapshot> {
@@ -1290,6 +1528,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     const activeScope = scope.meta
     const [{ employeesRoot }, { projects, known, live, focused }] = await Promise.all([readSettings(), listScopes()])
     const liveKeys = new Set(live.map((m) => m.scopeKey))
+    const subtaskMaps = new Map([...known.keys()].map((key) => [key, resolveActiveSubtasksForScope(key)]))
     const scopes = await Promise.all(
       [...known.values()].map(async (meta) => {
         const other = company.scopes[meta.scopeKey]
@@ -1301,7 +1540,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
           ...meta,
           unreadCount: other?.meetingFeed.filter((m) => m.unread).length ?? 0,
           messageCount: other?.meetingFeed.length ?? 0,
-          workingCount: state.seats.filter((s) => working(meta.scopeKey, s.id)).length,
+          workingCount: state.seats.filter((s) => working(meta.scopeKey, s.id, subtaskMaps.get(meta.scopeKey))).length,
           pathMissing
         }
       })
@@ -1354,8 +1593,9 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
 
       const sessionMatch = findSessionForScopedSeat(scopeKey, seat.id, scope.seatRuntime[seat.id])
       const key = runtimeKey(scopeKey, seat.id)
-      const isOptimisticWorking = working(scopeKey, seat.id)
-      const busyInOtherScopes = scopes.filter((m) => m.scopeKey !== scopeKey && working(m.scopeKey, seat.id))
+      const activeSubtasks = subtaskMaps.get(scopeKey)?.get(seat.id) ?? []
+      const isOptimisticWorking = working(scopeKey, seat.id, subtaskMaps.get(scopeKey))
+      const busyInOtherScopes = scopes.filter((m) => m.scopeKey !== scopeKey && working(m.scopeKey, seat.id, subtaskMaps.get(m.scopeKey)))
         .map((m) => m.workspaceName)
 
       let liveStatus: LiveSeatStatus = 'idle'
@@ -1364,7 +1604,14 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       const candidate = (effectiveSeat.lastReplyText || sessionMatch?.lastAssistantMessage || '').trim()
       const fullReply = isSilentBotReply(candidate) ? null : candidate
 
-      if (awaitingBossSeatIds.has(effectiveSeat.id)) {
+      if (activeSubtasks.length) {
+        const [first] = activeSubtasks
+        const n = activeSubtasks.length
+        liveStatus = 'working'
+        liveBubbleText = effectiveSeat.roleId === 'hr' ? `执行人事 · ${n} 子任务` : `工作中 · ${n} 个子任务`
+        liveActivityText = `子任务：${first.title}${n > 1 ? ` 等 ${n} 项` : ''}${first.activityText ? ` · ${first.activityText}` : ''}`
+        ensureWorkingPoll()
+      } else if (awaitingBossSeatIds.has(effectiveSeat.id)) {
         liveStatus = 'approval'
         liveBubbleText = '待审批'
       } else if (
@@ -1402,6 +1649,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         liveStatus,
         liveBubbleText,
         liveActivityText,
+        activeSubtasks, activeSubtaskCount: activeSubtasks.length,
         modelDisplayLabel: formatModelDisplay(cachedCatalog, effectiveSeat),
         lastOutputPreview: fullReply ? fullReply.replace(/\s+/g, ' ').slice(0, 260) : null,
         lastOutputFull: fullReply,
@@ -1472,6 +1720,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         s.liveStatus,
         s.liveBubbleText,
         s.liveActivityText ?? '',
+        s.activeSubtasks?.map((t) => [t.dispatchId, t.state, t.activityText ?? '']),
         s.lastOutputPreview ?? '',
         s.activeRuleCount,
         s.installedSkills.length
@@ -1531,6 +1780,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     for (const { meta } of Object.values(company?.scopes ?? {})) {
       if (usable(meta) && !known.has(meta.scopeKey)) known.set(meta.scopeKey, meta)
     }
+    knownScopes = known
     return { known, live, workspaces, projects, focused: live.find((m) => m.workspaceId && m.workspaceId === ctx?.workspaceId) }
   }
 
@@ -1738,6 +1988,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       optimisticWorkingUntil.set(key, now + 20000)
       activeTaskNoteBySeat.set(key, taskTitle)
       await persist()
+      if (seat.bindingKind === 'orca-bot') recentDispatchUntil = now + 90000
       ensureWorkingPoll(90000)
       return { delivered: true, sessionId, detail }
     }
@@ -1792,7 +2043,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   // Dispatch calls on different projects run concurrently, with writes ordered per project.
   const scopedRequests = new Set([
     'dispatchTask', 'meetingSend', 'meetingForward', 'meetingMarkRead', 'meetingSyncReports',
-    'markReplyRead', 'handoffOutput', 'readEmployeeOutput', 'openEmployeeChat', 'createRun',
+    'markReplyRead', 'handoffOutput', 'readEmployeeOutput', 'readSubtaskOutput', 'openEmployeeChat', 'createRun',
     'advanceStep', 'searchWorkspaceFiles', 'saveAttachment', 'readEmployeeMemory',
     'resetScopeSessions'
   ])
@@ -1818,7 +2069,10 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
 
   await refreshCliData(true)
   await loadState()
-  if (Object.values(company.scopes).some((s) => Object.values(s.seatRuntime).some((rt) => rt.sessionId))) {
+  await listScopes()
+  await refreshSubtasks(cachedWorkers)
+  if (Object.entries(company.scopes).some(([key, s]) => Object.values(s.seatRuntime).some((rt) => rt.sessionId) ||
+      resolveActiveSubtasksForScope(key).size)) {
     ensureWorkingPoll(30000)
   }
 
@@ -2711,6 +2965,20 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     return { outcome, snapshot }
   })
 
+  handle('studio.readSubtaskOutput', async ({ dispatchId, seatId }, scopeKey) => {
+    const active = resolveActiveSubtasksForScope(scopeKey)
+    const current = [...active.values()].flat().find((st) => st.dispatchId === dispatchId)
+    const worker = cachedWorkers.find((w) => w.dispatchId === dispatchId)
+    const stillActive = worker ? worker.active : [...cachedBotWorkByBot.values()].some((items) =>
+      items.some((i) => i.dispatchId === dispatchId && activeBotItem(i)))
+    const prior = seenSubtasksByScope.get(scopeKey)?.get(dispatchId)
+    const matched = current ?? (!stillActive && prior)
+    if (!matched || (seatId && (current ? !active.get(seatId)?.includes(current) : prior?.seatId !== seatId))) {
+      return { ok: false, state: null, text: '当前项目中未找到该子任务（已按项目隔离策略拦截）', turns: [] }
+    }
+    return { ...await readSubtask(matched), title: matched.title, agent: matched.agent }
+  })
+
   handle('studio.readEmployeeOutput', async ({ seatId }, scopeKey) => {
     await refreshCliData(true)
     const cur = projectState(scopeKey)
@@ -3145,6 +3413,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         clearScopedSession(key, seatId)
       }
       delete company.scopes[key]
+      seenSubtasksByScope.delete(key)
+      lastSubtaskSig.delete(key)
       recentSnapshots.delete(key)
       lastBroadcastSig.delete(key)
       removedNames.push(sc.meta.workspaceName || key)
