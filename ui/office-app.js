@@ -3,6 +3,7 @@ import {
   computeHandoffToggleState,
   esc,
   extractMentionedSeatIds,
+  meetingMentions,
   LOOK_SWATCHES,
   MEETING_DEFAULT_LIMIT,
   renderAnswerModal,
@@ -10,7 +11,7 @@ import {
   renderAnswerThread,
   renderSeatWorking,
   meetingWorkingText,
-  renderBottomWorkspace,
+  renderEmployeeResultHead,
   renderCommandDock,
   renderComposerAttachmentsMarkup,
   renderCubiclesDrawer,
@@ -27,7 +28,8 @@ import {
   renderProjectMenu,
   renderRulesModal,
   renderSettingsDrawer,
-  renderSidebarQuickRouting,
+  renderTeamDrawer,
+  renderTeamOverview,
   renderVoiceControlMarkup,
   renderWorkflowPage
 } from './office-views.js'
@@ -50,6 +52,11 @@ let sceneCtrl = null
 let dragSeatId = null
 let lastStructureSig = ''
 let lastMeetingFeedSig = ''
+let lastMeetingWorking = ''
+let lastTeamOverview = ''
+const feedResize = new ResizeObserver(() => {
+  if (ui.meetingPinnedBottom) scrollMeetingFeedToBottom(false)
+})
 let lastDockSig = null
 
 function dockSignatures(snap, selected) {
@@ -116,7 +123,12 @@ function computeStructureSig(snap) {
 }
 
 function isUserInteractingWithForm() {
+  const selection = window.getSelection()
+  if (selection && !selection.isCollapsed &&
+    document.getElementById('employee-result-body')?.contains(selection.anchorNode)) return true
   if (
+    ui.sendingTarget ||
+    ui.meetingDraft.trim() || ui.taskDraft.trim() || ui.ruleDraft.trim() || ui.followupDraft.trim() ||
     ui.suggest.open ||
     ui.voice.status !== 'idle' ||
     ui.dockAttachments.length > 0 ||
@@ -135,18 +147,19 @@ function isUserInteractingWithForm() {
 
 const createUiState = () => ({
   tab: 'office',
+  stageExpanded: false,
   selectedSeatId: null,
   resultCollapsed: false,
   stoppingSeats: new Map(),
   banner: null,
   bannerError: false,
+  sendingTarget: null,
+  composerError: null,
   projectMenuOpen: false,
   modelPopoverOpen: false,
   newSessionMode: false,
-  addingDeptInline: false,
-  editingPurpose: false,
   activeModal: null, // 'answer' | 'rules' | 'memory' | null
-  activeDrawer: null, // 'settings' | 'cubicles' | null
+  activeDrawer: null, // 'team' | 'settings' | 'cubicles' | null
   focusDeptId: null,
   emptyDeskMenu: null, // { departmentId, slotIndex, x, y, showMoveList }
   proposingBots: false,
@@ -358,6 +371,7 @@ function syncDefaults(snap) {
   }
   if (ui.selectedSeatId && !snap.liveSeats.some((s) => s.seat.id === ui.selectedSeatId)) {
     selectSeat(null)
+    if (ui.activeDrawer === 'settings') ui.activeDrawer = 'team'
   }
   if (!ui.equipSeatId && snap.liveSeats.length > 0) {
     ui.equipSeatId = snap.liveSeats[0].seat.id
@@ -389,7 +403,60 @@ async function loadSkills() {
   }
 }
 
+// Keep full-size HTML captions readable when the stage shrinks. Only shift
+// overlapping captions, leaving the 3D projection and hit targets untouched.
+function separateOfficeLabels(overlay) {
+  const width = overlay.clientWidth
+  const height = overlay.clientHeight
+  if (!width || !height) return
+  const bubbles = [...overlay.querySelectorAll('.emp-bubble')]
+  const labels = [...bubbles, ...overlay.querySelectorAll('.room-tag')]
+  const occupied = bubbles.map((el) => ({
+    left: el.offsetLeft - 10, right: el.offsetLeft + 10,
+    top: el.offsetTop + 3, bottom: el.offsetTop + 23
+  }))
+  const bounds = overlay.getBoundingClientRect()
+  for (const control of overlay.parentElement.querySelectorAll('.orbit-controls, .stage-top-left, .stage-top-right, .empty-pill')) {
+    const { left, top, right, bottom } = control.getBoundingClientRect()
+    occupied.push({ left: left - bounds.left, right: right - bounds.left, top: top - bounds.top, bottom: bottom - bounds.top })
+  }
+  const placements = []
+  for (const el of labels) {
+    const w = el.offsetWidth
+    const h = el.offsetHeight
+    const x = el.offsetLeft - w / 2
+    const room = el.classList.contains('room-tag')
+    const y = el.offsetTop - (room ? h / 2 : h)
+    if (x + w < 0 || x > width || y + h < 0 || y > height) continue
+    let best = Infinity
+    let chosen
+    const tops = [Math.max(3, Math.min(height - h - 3, y))]
+    for (const box of occupied) tops.push(box.top - h - 3, box.bottom + 3)
+    for (const top of tops) {
+      if (top < 3 || top + h > height - 3 || (top - y) ** 2 >= best) continue
+      const row = occupied.filter((box) => box.top < top + h + 3 && box.bottom > top - 3)
+      const lefts = [x]
+      for (const box of row) lefts.push(box.left - w - 3, box.right + 3)
+      for (const left of lefts) {
+        const distance = (room ? 3 : 1) * (left - x) ** 2 + (top - y) ** 2
+        if (left < 3 || left + w > width - 3 || distance >= best) continue
+        if (row.some((box) => box.left < left + w + 3 && box.right > left - 3)) continue
+        best = distance
+        chosen = { left, top, right: left + w, bottom: top + h }
+      }
+    }
+    if (chosen) {
+      occupied.push(chosen)
+      placements.push([el, chosen.left - x, chosen.top - y])
+    }
+  }
+  for (const [el, dx, dy] of placements) el.style.translate = `${dx}px ${dy}px`
+}
+
+const captionObserver = new MutationObserver(([change]) => separateOfficeLabels(change.target))
+
 function destroyScene() {
+  captionObserver.disconnect()
   if (sceneCtrl) {
     sceneCtrl.dispose()
     sceneCtrl = null
@@ -487,15 +554,15 @@ async function openAnswerModalFor(seatId, subtaskDispatchId = null) {
   }
 }
 
-function mountOrUpdateScene(compact) {
+function mountOrUpdateScene() {
   const vp = document.getElementById('office-viewport')
   if (!vp || !snapshot) return
   if (!sceneCtrl || sceneCtrl.vp !== vp) {
     destroyScene()
+    captionObserver.observe(vp.querySelector('.office-overlay'), { childList: true })
     sceneCtrl = new IsometricOfficeController(vp, {
       onSelectSeat: (seatId) => {
         selectSeat(seatId)
-        ui.editingPurpose = false
         ui.emptyDeskMenu = null
         ui.projectMenuOpen = false
         renderDynamic()
@@ -515,9 +582,6 @@ function mountOrUpdateScene(compact) {
     })
   }
   sceneCtrl.update(snapshot.state.departments, snapshot.liveSeats, ui.selectedSeatId, snapshot.activeHandoffs || [])
-  if (compact && sceneCtrl.camState.targetZoom === 1) {
-    sceneCtrl.camState.targetZoom = 0.86
-  }
 }
 
 function getActiveProjectLabel(snap) {
@@ -569,7 +633,8 @@ function renderTopBar(snap) {
           </div>
         </div>
         <div class="topbar-right">
-          <button type="button" class="pill-btn" id="btn-open-cubicles">隔间</button>
+          ${ui.tab === 'hr' ? '<button type="button" class="pill-btn" data-tab="office">办公室</button>' : ''}
+          <button type="button" class="pill-btn" id="btn-open-manage">管理</button>
           <button type="button" class="pill-btn primary" id="btn-open-hall">大厅</button>
           <button type="button" class="icon-btn" id="btn-refresh" title="刷新">↻</button>
         </div>
@@ -601,7 +666,7 @@ function renderTopBar(snap) {
       </div>
 
       <div class="topbar-right">
-        <button type="button" class="pill-btn" id="btn-open-cubicles">隔间</button>
+        <button type="button" class="pill-btn" id="btn-open-manage">☰ 管理</button>
         <button type="button" class="icon-btn" id="btn-refresh" title="刷新">↻</button>
       </div>
     </div>
@@ -622,17 +687,15 @@ function ensureShell() {
           <div class="office-viewport" id="office-viewport">
             <canvas></canvas>
             <div class="office-overlay"></div>
-            <div class="stage-top-left" id="slot-stage-chip"></div>
-            <div class="stage-top-right" id="slot-stage-actions"></div>
+            <div class="stage-top-left" id="slot-stage-chip" data-office-ui="1"></div>
+            <div class="stage-top-right" id="slot-stage-actions" data-office-ui="1"></div>
             <div id="slot-desk-menu"></div>
-            <div class="orbit-controls">
+            <div class="orbit-controls" data-office-ui="1">
+              ${compact ? '' : '<button type="button" class="orbit-btn" id="btn-stage-expand" title="展开 2.5D 办公室">⤢</button>'}
               <button type="button" class="orbit-btn" id="btn-rot-l" title="左转">↺</button>
               <button type="button" class="orbit-btn" id="btn-rot-r" title="右转">↻</button>
-              ${
-                !compact
-                  ? '<button type="button" class="orbit-btn" id="btn-zoom-in" title="放大">＋</button><button type="button" class="orbit-btn" id="btn-zoom-out" title="缩小">－</button>'
-                  : ''
-              }
+              <button type="button" class="orbit-btn" id="btn-zoom-in" title="放大">＋</button>
+              <button type="button" class="orbit-btn" id="btn-zoom-out" title="缩小">－</button>
             </div>
           </div>
         </div>
@@ -642,6 +705,11 @@ function ensureShell() {
     </div>
   `
   document.getElementById('btn-rot-l').onclick = () => sceneCtrl?.rotate(-0.24)
+  const expand = document.getElementById('btn-stage-expand')
+  if (expand) expand.onclick = () => {
+    ui.stageExpanded = !ui.stageExpanded
+    syncOfficeLayout()
+  }
   document.getElementById('btn-rot-r').onclick = () => sceneCtrl?.rotate(0.24)
   const zi = document.getElementById('btn-zoom-in')
   const zo = document.getElementById('btn-zoom-out')
@@ -722,9 +790,8 @@ function bindLiveStripActions(selected) {
       }
     }
   }
-  const quickHandoff = document.getElementById('btn-quick-handoff')
-  if (quickHandoff && selected) {
-    quickHandoff.onclick = async (e) => {
+  rootEl.querySelectorAll('#btn-quick-handoff, #drw-handoff-now').forEach((btn) => {
+    btn.onclick = async (e) => {
       e.stopPropagation()
       const res = await req('studio.handoffOutput', {
         fromSeatId: selected.seat.id,
@@ -734,7 +801,7 @@ function bindLiveStripActions(selected) {
       setBanner(res.outcome.detail, !res.outcome.delivered)
       renderDynamic()
     }
-  }
+  })
 }
 
 /** Surgical live update: refreshes ONLY status chips, working cards, pill dots, and 2.5D scene without EVER destroying form inputs or dropdowns! */
@@ -754,7 +821,7 @@ function applySurgicalLiveUpdate() {
   }
 
   // 2. Update 2.5D scene (fast path skips 3D rebuild when only status text changed)
-  if ((compact || ui.tab === 'office') && sceneCtrl) {
+  if (ui.tab === 'office' && sceneCtrl) {
     sceneCtrl.update(snap.state.departments, snap.liveSeats, ui.selectedSeatId, snap.activeHandoffs || [])
   }
 
@@ -767,10 +834,13 @@ function applySurgicalLiveUpdate() {
     }
     if (sig.head !== lastDockSig?.head || sig.reply !== lastDockSig?.reply) {
       const result = dockLive.querySelector('#slot-employee-result')
-      const body = result.querySelector('.employee-result-body')
-      const scrollTop = body?.scrollTop || 0
-      result.innerHTML = renderEmployeeResult(snap, selected, compact, ui.resultCollapsed)
-      if (body && sig.reply === lastDockSig?.reply) result.querySelector('.employee-result-body').scrollTop = scrollTop
+      const head = result.querySelector('.employee-result-head')
+      if (head && sig.reply === lastDockSig?.reply) {
+        // Preserve the actual Markdown nodes, including the user's selection.
+        head.outerHTML = renderEmployeeResultHead(snap, selected, compact, ui.resultCollapsed)
+      } else {
+        result.innerHTML = renderEmployeeResult(snap, selected, compact, ui.resultCollapsed)
+      }
       const input = document.getElementById('dock-task-input') || document.getElementById('dock-hr-input')
       if (input) input.placeholder = employeePlaceholder(selected)
     }
@@ -800,7 +870,20 @@ function applySurgicalLiveUpdate() {
   }
   const meetingWorking = document.getElementById('slot-meeting-working')
   if (meetingWorking) {
-    meetingWorking.innerHTML = renderMeetingWorkingMarkup(snap, compact)
+    const markup = renderMeetingWorkingMarkup(snap, compact)
+    if (markup !== lastMeetingWorking) {
+      lastMeetingWorking = markup
+      meetingWorking.innerHTML = markup
+      if (ui.meetingPinnedBottom) scrollMeetingFeedToBottom(false)
+    }
+  }
+  const overview = document.getElementById('slot-team-overview')
+  if (overview) {
+    const markup = renderTeamOverview(snap, selected)
+    if (markup !== lastTeamOverview) {
+      lastTeamOverview = markup
+      overview.innerHTML = markup
+    }
   }
   const meetingFeedEl = document.getElementById('slot-meeting-feed')
   const nextFeedSig = computeMeetingFeedSig(snap)
@@ -861,6 +944,37 @@ function applySurgicalLiveUpdate() {
   bindLiveStripActions(selected)
 }
 
+function renderToast() {
+  const slot = document.getElementById('slot-toast')
+  if (!slot || !snapshot) return
+  const cliErr = !snapshot.cliAvailable && snapshot.cliWarning
+    ? `<div class="toast-bar error"><span>${esc(snapshot.cliWarning)}</span><button type="button" class="pill-btn" id="btn-retry-cli">重试</button></div>`
+    : ''
+  const msgBar = ui.banner
+    ? `<div class="toast-bar${ui.bannerError ? ' error' : ''}"><span>${esc(ui.banner)}</span><button type="button" class="chip-x" id="btn-dismiss-toast">×</button></div>`
+    : ''
+  slot.innerHTML = cliErr + msgBar
+  const retry = document.getElementById('btn-retry-cli')
+  if (retry) retry.onclick = () => void doFullRefresh()
+  const dismiss = document.getElementById('btn-dismiss-toast')
+  if (dismiss) dismiss.onclick = () => {
+    setBanner(null)
+    renderToast()
+  }
+}
+
+function syncOfficeLayout() {
+  const shell = document.getElementById('studio-shell')
+  shell.classList.toggle('office-locked', ui.tab === 'office' && !ui.stageExpanded)
+  shell.classList.toggle('stage-expanded', ui.stageExpanded)
+  const expand = document.getElementById('btn-stage-expand')
+  if (expand) {
+    expand.title = ui.stageExpanded ? '收紧 2.5D 办公室' : '展开 2.5D 办公室'
+    expand.textContent = ui.stageExpanded ? '⤡' : '⤢'
+    expand.setAttribute('aria-expanded', String(ui.stageExpanded))
+  }
+}
+
 function renderDynamic() {
   if (!snapshot) return
   pendingFullRender = false
@@ -877,21 +991,12 @@ function renderDynamic() {
   if (topSlot) topSlot.innerHTML = renderTopBar(snap)
 
   // 2. Toast / CLI warning
-  const toastSlot = document.getElementById('slot-toast')
-  if (toastSlot) {
-    const cliErr =
-      !snap.cliAvailable && snap.cliWarning
-        ? `<div class="toast-bar error"><span>${esc(snap.cliWarning)}</span><button type="button" class="pill-btn" id="btn-retry-cli">重试</button></div>`
-        : ''
-    const msgBar = ui.banner
-      ? `<div class="toast-bar${ui.bannerError ? ' error' : ''}"><span>${esc(ui.banner)}</span><button type="button" class="chip-x" id="btn-dismiss-toast">×</button></div>`
-      : ''
-    toastSlot.innerHTML = cliErr + msgBar
-  }
+  renderToast()
 
   // 3. Stage visibility & update (NEVER destroy WebGL canvas!)
   const stageSlot = document.getElementById('slot-office-stage')
-  const showOffice = compact || ui.tab === 'office'
+  const showOffice = ui.tab === 'office'
+  syncOfficeLayout()
   if (stageSlot) {
     stageSlot.style.display = showOffice ? '' : 'none'
   }
@@ -913,16 +1018,32 @@ function renderDynamic() {
     if (menuSlot) {
       menuSlot.innerHTML = renderEmptyDeskMenu(snap, ui.emptyDeskMenu)
     }
-    mountOrUpdateScene(compact)
+    mountOrUpdateScene()
   }
 
   // 4. Main content below stage
   const mainSlot = document.getElementById('slot-main-content')
+  feedResize.disconnect()
   if (mainSlot) {
     if (showOffice) {
-      mainSlot.innerHTML = compact
-        ? `${renderCommandDock(snap, selected, ui, true)}<div style="height:8px"></div>${renderSidebarQuickRouting(snap, selected)}`
-        : `<div style="display:flex;flex-direction:column;gap:12px;">${renderCommandDock(snap, selected, ui, false)}${renderBottomWorkspace(snap, selected, ui)}</div>`
+      const previousSeat = mainSlot.querySelector('.seat-pill.selected')?.dataset.selectSeat
+      const resultTop = mainSlot.querySelector('.employee-result-body')?.scrollTop
+      const rowLeft = mainSlot.querySelector('.seat-pill-row')?.scrollLeft || 0
+      mainSlot.innerHTML = renderCommandDock(snap, selected, ui, compact)
+      const row = mainSlot.querySelector('.seat-pill-row')
+      row.scrollLeft = rowLeft
+      if (previousSeat !== selected?.seat.id) {
+        const pill = row.querySelector('.selected')
+        if (pill) row.scrollLeft += pill.getBoundingClientRect().left - row.getBoundingClientRect().left -
+          (row.clientWidth - pill.offsetWidth) / 2
+      } else if (resultTop && selected && lastDockSig?.reply === (selected.lastOutputFull || selected.lastOutputPreview)) {
+        const body = mainSlot.querySelector('.employee-result-body')
+        if (body) body.scrollTop = resultTop
+      }
+      if (!selected) {
+        lastMeetingWorking = renderMeetingWorkingMarkup(snap, compact)
+        feedResize.observe(document.getElementById('slot-meeting-feed'))
+      }
     } else if (ui.tab === 'workflow') {
       mainSlot.innerHTML = renderWorkflowPage(snap, ui)
     } else {
@@ -935,6 +1056,8 @@ function renderDynamic() {
   // 5. Overlays (Modals & Drawers)
   const overlaySlot = document.getElementById('slot-overlays')
   if (overlaySlot) {
+    const previousDrawer = overlaySlot.querySelector('[data-drawer-tab][aria-pressed="true"]')?.dataset.drawerTab
+    const drawerTop = overlaySlot.querySelector('.drawer-body')?.scrollTop || 0
     let html = ''
     if (ui.activeModal === 'answer' && ui.answerSeatId) {
       html = renderAnswerModal(snap, ui.answerSeatId, ui)
@@ -942,48 +1065,33 @@ function renderDynamic() {
       html = renderRulesModal(snap, selected.seat.id, ui)
     } else if (ui.activeModal === 'memory' && selected) {
       html = renderMemoryModal(snap, ui)
+    } else if (ui.activeDrawer === 'team') {
+      html = renderTeamDrawer(snap, selected, ui)
+      lastTeamOverview = renderTeamOverview(snap, selected)
     } else if (ui.activeDrawer === 'settings' && selected) {
       html = renderSettingsDrawer(snap, selected)
     } else if (ui.activeDrawer === 'cubicles') {
       html = renderCubiclesDrawer(snap, ui)
     }
     overlaySlot.innerHTML = html
+    const drawer = overlaySlot.querySelector('.drawer-body')
+    if (drawer && previousDrawer === ui.activeDrawer) drawer.scrollTop = drawerTop
+    else if (drawer) drawer.querySelector('.cubicle-card.highlight')?.scrollIntoView({ block: 'nearest' })
+    if (drawer && !previousDrawer) drawer.parentElement.classList.add('opening')
   }
 
   bindAllEvents(selected)
 }
 
-function bindCubicleInteractiveControls() {
-  // Inline add dept button inside bottom workspace
-  const toggleInline = document.getElementById('btn-toggle-inline-dept')
-  if (toggleInline) {
-    toggleInline.onclick = () => {
-      ui.addingDeptInline = !ui.addingDeptInline
-      renderDynamic()
-    }
-  }
-  const inlineNewInp = document.getElementById('inline-new-dept')
-  if (inlineNewInp) {
-    inlineNewInp.oninput = () => (ui.newDeptName = inlineNewInp.value)
-    inlineNewInp.onkeydown = (e) => {
-      if (e.key === 'Enter' && !e.isComposing) document.getElementById('btn-inline-add-dept')?.click()
-    }
-  }
-  const inlineAddBtn = document.getElementById('btn-inline-add-dept')
-  if (inlineAddBtn) {
-    inlineAddBtn.onclick = async () => {
-      const name = ui.newDeptName.trim()
-      if (!name) return
-      const pal = DEPT_PALETTES[snapshot.state.departments.length % DEPT_PALETTES.length]
-      ui.newDeptName = ''
-      ui.addingDeptInline = false
-      snapshot = await req('studio.addDepartment', { name, accent: pal.accent, rugTint: pal.rugTint })
-      syncDefaults(snapshot)
-      renderDynamic()
-    }
-  }
+function openHrPage(fieldId) {
+  ui.activeDrawer = null
+  ui.emptyDeskMenu = null
+  ui.tab = 'hr'
+  renderDynamic()
+  document.getElementById(fieldId)?.focus()
+}
 
-  // Drawer add dept
+function bindCubicleInteractiveControls() {
   const newInput = document.getElementById('new-dept-name')
   if (newInput) {
     newInput.oninput = () => (ui.newDeptName = newInput.value)
@@ -1069,13 +1177,7 @@ function bindCubicleInteractiveControls() {
   rootEl.querySelectorAll('[data-hire-slot-dept]').forEach((btn) => {
     btn.onclick = () => {
       ui.hireDeptId = btn.dataset.hireSlotDept
-      ui.activeDrawer = null
-      if (MODE === 'sidebar') {
-        void req('studio.openHall')
-        return
-      }
-      ui.tab = 'hr'
-      renderDynamic()
+      openHrPage('hire-name')
     }
   })
 
@@ -1113,184 +1215,6 @@ function bindCubicleInteractiveControls() {
   })
 }
 
-function bindBottomEmployeeConsoleEvents(selected) {
-  if (!selected) return
-  const seatId = selected.seat.id
-
-  const titleInp = document.getElementById('con-title')
-  if (titleInp) {
-    const saveTitle = async () => {
-      const title = titleInp.value.trim()
-      if (!title || title === selected.seat.title) return
-      snapshot = await req('studio.updateSeat', { seatId, patch: { title } })
-      renderDynamic()
-    }
-    titleInp.onblur = () => void saveTitle()
-    titleInp.onkeydown = (e) => {
-      if (e.key === 'Enter' && !e.isComposing) titleInp.blur()
-    }
-  }
-
-  const togPurp = document.getElementById('con-toggle-purpose')
-  if (togPurp) {
-    togPurp.onclick = () => {
-      ui.editingPurpose = !ui.editingPurpose
-      renderDynamic()
-    }
-  }
-  const purpTa = document.getElementById('con-purpose')
-  if (purpTa) {
-    purpTa.onblur = async () => {
-      const soulPurpose = purpTa.value.trim()
-      if (soulPurpose === selected.seat.soulPurpose) return
-      snapshot = await req('studio.updateSeat', { seatId, patch: { soulPurpose } })
-      setBanner('已保存岗位职责')
-      renderDynamic()
-    }
-  }
-
-  rootEl.querySelectorAll('[data-con-policy]').forEach((btn) => {
-    btn.onclick = async () => {
-      snapshot = await req('studio.updateSeat', {
-        seatId,
-        patch: { handoffPolicy: btn.dataset.conPolicy }
-      })
-      renderDynamic()
-    }
-  })
-
-  const nextSel = document.getElementById('con-next')
-  if (nextSel) {
-    nextSel.onchange = async () => {
-      snapshot = await req('studio.updateSeat', {
-        seatId,
-        patch: { nextSeatId: nextSel.value || null }
-      })
-      renderDynamic()
-    }
-  }
-
-  const handoffNow = document.getElementById('con-handoff-now')
-  if (handoffNow) {
-    handoffNow.onclick = async () => {
-      const res = await req('studio.handoffOutput', {
-        fromSeatId: seatId,
-        summary: selected.lastOutputFull || selected.lastOutputPreview || '请接手当前任务继续推进'
-      })
-      snapshot = res.snapshot
-      setBanner(res.outcome.detail, !res.outcome.delivered)
-      renderDynamic()
-    }
-  }
-
-
-  const agSel = document.getElementById('con-agent')
-  const modSel = document.getElementById('con-model')
-  const effSel = document.getElementById('con-effort')
-  const saveModel = async (agent, model, effort) => {
-    const res = await req('studio.setEmployeeModel', {
-      seatId,
-      agent,
-      model: model || null,
-      effort: effort || null
-    })
-    snapshot = res.snapshot
-    setBanner(res.message)
-    renderDynamic()
-  }
-  if (agSel) {
-    agSel.onchange = () => {
-      const d = pickDefaultModelForAgent(snapshot.agentCatalog, agSel.value)
-      void saveModel(agSel.value, d.model, d.effort)
-    }
-  }
-  if (modSel) {
-    modSel.onchange = () => {
-      const ag = snapshot.agentCatalog.find((a) => a.id === (agSel?.value || selected.seat.agent))
-      const mod = ag?.models.find((m) => m.id === modSel.value)
-      const eff = mod?.defaultEffort || mod?.efforts?.[0]?.value || ''
-      void saveModel(agSel?.value || selected.seat.agent, modSel.value, eff)
-    }
-  }
-  if (effSel) {
-    effSel.onchange = () =>
-      void saveModel(
-        agSel?.value || selected.seat.agent,
-        modSel?.value || selected.seat.model,
-        effSel.value
-      )
-  }
-
-  const conMem = document.getElementById('con-open-memory')
-  if (conMem) conMem.onclick = () => void openMemoryModalFor(seatId)
-
-  const conPropose = document.getElementById('con-propose-bot')
-  if (conPropose) {
-    conPropose.onclick = async () => {
-      conPropose.disabled = true
-      conPropose.textContent = '正在发起提议…'
-      const res = await req('studio.proposeOfficialBots', { seatIds: [seatId], openProposerChat: true })
-      snapshot = res.snapshot
-      setBanner(res.message, !res.delivered)
-      renderDynamic()
-    }
-  }
-
-  const conBind = document.getElementById('con-bind-bot')
-  if (conBind) {
-    conBind.onchange = async () => {
-      const botId = conBind.value
-      if (!botId) return
-      const res = await req('studio.bindSeatToOfficialBot', { seatId, botId })
-      snapshot = res.snapshot
-      syncDefaults(snapshot)
-      setBanner(res.message)
-      renderDynamic()
-    }
-  }
-
-  const conRules = document.getElementById('con-open-rules')
-  if (conRules) {
-    conRules.onclick = () => {
-      ui.stewardTargetId = seatId
-      ui.activeModal = 'rules'
-      ui.activeDrawer = null
-      renderDynamic()
-    }
-  }
-  const conHr = document.getElementById('con-goto-hr')
-  if (conHr) {
-    conHr.onclick = () => {
-      ui.equipSeatId = seatId
-      ui.tab = 'hr'
-      renderDynamic()
-    }
-  }
-  const conSet = document.getElementById('con-open-settings')
-  if (conSet) {
-    conSet.onclick = () => {
-      ui.activeDrawer = 'settings'
-      ui.activeModal = null
-      renderDynamic()
-    }
-  }
-  const conRm = document.getElementById('con-remove-seat')
-  if (conRm) {
-    conRm.onclick = async () => {
-      snapshot = await req('studio.removeSeat', { seatId })
-      syncDefaults(snapshot)
-      renderDynamic()
-    }
-  }
-  rootEl.querySelectorAll('[data-con-rm-skill]').forEach((btn) => {
-    btn.onclick = async () => {
-      const res = await req('studio.removeSkill', { seatId, slug: btn.dataset.conRmSkill })
-      snapshot = res.snapshot
-      renderDynamic()
-    }
-  })
-}
-
 function syncHandoffToggleInPlace(composer, targets) {
   const wrap = document.getElementById(`${composer}-handoff-wrap`)
   if (!wrap) return
@@ -1323,31 +1247,29 @@ function syncMeetingMentionUiInPlace() {
     const id = btn.dataset.meetingMention
     btn.classList.toggle('active', id === 'all' ? hasAll : !hasAll && set.has(id))
   })
-  const hintEl = document.getElementById('meeting-target-hint')
-  if (hintEl) {
-    hintEl.textContent = seatIds.length > 0 ? `将发给 ${seatIds.length} 人` : '请点选 @员工'
-  }
+  syncComposerFeedback('meeting', seatIds.length > 0 ? `将发给 ${seatIds.length} 人` : '请点选 @员工')
 }
 
-function toggleMeetingMentionToken(token) {
+function toggleMeetingMentionToken(id) {
   const ta = document.getElementById('meeting-input')
   if (!ta) return
-  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const re = new RegExp(`(?:^|\\s)${escaped}(?=\\s|$|[，。！？,!?])`, 'g')
+  const seats = snapshot.liveSeats.map((ls) => ls.seat)
+  const name = id === 'all' ? '全员' : seats.find((s) => s.id === id)?.name
+  if (!name) return
   let nextVal = ta.value
-  if (re.test(nextVal)) {
-    nextVal = nextVal
-      .replace(new RegExp(`(?:^|\\s)${escaped}(?=\\s|$|[，。！？,!?])`, 'g'), ' ')
-      .replace(/\s{2,}/g, ' ')
-      .trimStart()
+  const ranges = [...meetingMentions(nextVal, seats)].filter((m) => m.id === id)
+  if (ranges.length) {
+    for (const { start, end } of ranges.reverse()) {
+      nextVal = nextVal.slice(0, start) + nextVal.slice(end)
+    }
+    nextVal = nextVal.trimStart()
   } else {
     const prefix = nextVal && !/\s$/.test(nextVal) ? ' ' : ''
-    nextVal = `${nextVal}${prefix}${token} `
+    nextVal = `${nextVal}${prefix}@${name} `
   }
   ta.value = nextVal
-  ui.meetingDraft = nextVal
+  setComposerDraft('meeting', nextVal)
   autoResizeTextarea(ta, 46)
-  syncMeetingMentionUiInPlace()
   ta.focus()
 }
 
@@ -1579,15 +1501,7 @@ function bindMeetingEvents() {
   }
 
   rootEl.querySelectorAll('[data-meeting-mention]').forEach((btn) => {
-    btn.onclick = () => {
-      const id = btn.dataset.meetingMention
-      if (id === 'all') {
-        toggleMeetingMentionToken('@全员')
-        return
-      }
-      const name = snapshot.liveSeats.find((s) => s.seat.id === id)?.seat.name
-      if (name) toggleMeetingMentionToken(`@${name}`)
-    }
+    btn.onclick = () => toggleMeetingMentionToken(btn.dataset.meetingMention)
   })
 
   const clearQuote = document.getElementById('btn-meeting-clear-quote')
@@ -1598,59 +1512,8 @@ function bindMeetingEvents() {
     }
   }
 
-  const send = async () => {
-    const readyAtts = ui.meetingAttachments.filter((a) => !a.uploading && a.absPath)
-    if (ui.meetingAttachments.some((a) => a.uploading)) {
-      setBanner('图片正在保存中，请稍候一秒再发送')
-      renderDynamic()
-      return
-    }
-    const prompt = ui.meetingDraft.trim()
-    if (!prompt && readyAtts.length === 0) return
-    const { hasAll, seatIds } = extractMentionedSeatIds(prompt, snapshot.liveSeats)
-    if (seatIds.length === 0) {
-      setBanner('请先点选上方 @员工 或输入 @全员 / @同事 指定执行人', true)
-      renderDynamic()
-      return
-    }
-    closeSuggestMenu()
-    const payloadAtts = stripAttachmentPreviews(readyAtts)
-    const quoteId = ui.meetingQuote?.id || null
-    const useNew = ui.meetingNewSession
-    const targets = snapshot.liveSeats.filter((ls) => seatIds.includes(ls.seat.id))
-    const handoff = computeHandoffToggleState(targets, snapshot.liveSeats, ui.meetingHandoffOverride)
-    ui.meetingHandoffOverride = null
-    ui.meetingHandoffTargetKey = ''
-    ui.meetingDraft = ''
-    ui.meetingAttachments = []
-    ui.meetingQuote = null
-    ui.meetingNewSession = false
-    setBanner(`已派发给 ${seatIds.length} 位员工，回复将自动汇入会议室…`)
-    renderDynamic()
-    const res = await req('studio.meetingSend', {
-      prompt,
-      targetSeatIds: seatIds,
-      broadcastAll: hasAll,
-      ...(handoff.hasWorkflowLink ? { autoHandoff: handoff.enabled } : {}),
-      quoteMessageId: quoteId,
-      newSession: useNew,
-      ...(payloadAtts.length > 0 ? { attachments: payloadAtts } : {})
-    })
-    snapshot = res.snapshot
-    setBanner(res.detail, !res.delivered)
-    ui.meetingPinnedBottom = true
-    renderDynamic()
-    scrollMeetingFeedToBottom(false)
-  }
-
   const ta = document.getElementById('meeting-input')
-  if (ta) {
-    bindRichComposer('meeting', ta, null, () => void send())
-    syncMeetingMentionUiInPlace()
-  }
-
-  const sendBtn = document.getElementById('btn-meeting-send')
-  if (sendBtn) sendBtn.onclick = () => void send()
+  if (ta) bindRichComposer('meeting', ta, null)
 
   const newBtn = document.getElementById('btn-meeting-new')
   if (newBtn) {
@@ -1776,16 +1639,25 @@ function bindAllEvents(selected) {
     }
   })
 
-  const cubBtn = document.getElementById('btn-open-cubicles')
-  if (cubBtn) {
-    cubBtn.onclick = () => {
+  const manage = document.getElementById('btn-open-manage')
+  manage.onclick = () => {
+    ui.focusDeptId = null
+    ui.activeDrawer = 'team'
+    ui.activeModal = null
+    ui.emptyDeskMenu = null
+    ui.projectMenuOpen = false
+    renderDynamic()
+  }
+  rootEl.querySelectorAll('[data-drawer-tab]').forEach((btn) => {
+    btn.onclick = () => {
+      if (ui.activeDrawer === btn.dataset.drawerTab) return
       ui.focusDeptId = null
-      ui.activeDrawer = ui.activeDrawer === 'cubicles' ? null : 'cubicles'
-      ui.activeModal = null
-      ui.emptyDeskMenu = null
+      ui.activeDrawer = btn.dataset.drawerTab
       renderDynamic()
     }
-  }
+  })
+  const hire = document.getElementById('btn-team-hire')
+  if (hire) hire.onclick = () => openHrPage('hire-name')
 
   const refBtn = document.getElementById('btn-refresh')
   if (refBtn) refBtn.onclick = () => void doFullRefresh()
@@ -1802,67 +1674,9 @@ function bindAllEvents(selected) {
   const demoBtn = document.getElementById('btn-demo-handoff')
   if (demoBtn) demoBtn.onclick = () => sceneCtrl?.triggerHandoffDemo()
 
-  const retryCli = document.getElementById('btn-retry-cli')
-  if (retryCli) retryCli.onclick = () => void doFullRefresh()
-
-  const dismissToast = document.getElementById('btn-dismiss-toast')
-  if (dismissToast) {
-    dismissToast.onclick = () => {
-      ui.banner = null
-      renderDynamic()
-    }
-  }
-
-  // Add business employee / room shortcuts
-  const openAddEmployee = () => {
-    if (MODE === 'sidebar') {
-      void req('studio.openHall')
-      return
-    }
-    ui.tab = 'hr'
-    renderDynamic()
-  }
-  ;['btn-empty-hire', 'btn-empty-hire-right'].forEach((id) => {
-    const btn = document.getElementById(id)
-    if (btn) btn.onclick = openAddEmployee
-  })
-
   // Direct dock delegation to fixed HR (安人事 — 全能人事总管，无限制自由对话与执行)
   const dockHrInput = document.getElementById('dock-hr-input')
-  const sendDockHr = async () => {
-    const readyAtts = ui.hrAttachments.filter((a) => !a.uploading && a.absPath)
-    if (ui.hrAttachments.some((a) => a.uploading)) {
-      setBanner('图片正在保存中，请稍候一秒再发送')
-      renderDynamic()
-      return
-    }
-    const instruction =
-      ui.ruleDraft.trim() ||
-      (readyAtts.length > 0 ? '请查看我附带的图片并按要求处理人事与技能安排' : '')
-    if (!instruction) return
-    closeSuggestMenu()
-    const payloadAtts = stripAttachmentPreviews(readyAtts)
-    const useNewSession = ui.newSessionMode
-    ui.ruleDraft = ''
-    ui.hrAttachments = []
-    ui.newSessionMode = false
-    setBanner('已交给安人事处理，后台执行后将自动同步到办公室…')
-    renderDynamic()
-    const res = await req('studio.delegateToSteward', {
-      instruction,
-      mode: 'general',
-      newSession: useNewSession,
-      ...(payloadAtts.length > 0 ? { attachments: payloadAtts } : {})
-    })
-    snapshot = res.snapshot
-    setBanner(res.message, !res.outcome?.delivered)
-    renderDynamic()
-  }
-  if (dockHrInput) {
-    bindRichComposer('hr', dockHrInput, selected?.seat.id, () => void sendDockHr())
-  }
-  const dockHrSend = document.getElementById('btn-dock-hr-send')
-  if (dockHrSend) dockHrSend.onclick = () => void sendDockHr()
+  if (dockHrInput) bindRichComposer('hr', dockHrInput, selected?.seat.id)
 
   // Orca-style inline Model & Effort Popover inside Composer
   const modelPopBtn = document.getElementById('btn-composer-model')
@@ -1941,13 +1755,7 @@ function bindAllEvents(selected) {
   if (microHire && ui.emptyDeskMenu) {
     microHire.onclick = () => {
       ui.hireDeptId = ui.emptyDeskMenu.departmentId
-      ui.emptyDeskMenu = null
-      if (MODE === 'sidebar') {
-        void req('studio.openHall')
-        return
-      }
-      ui.tab = 'hr'
-      renderDynamic()
+      openHrPage('hire-name')
     }
   }
   const microToggleMove = document.getElementById('micro-toggle-move')
@@ -1988,27 +1796,31 @@ function bindAllEvents(selected) {
   bindLiveStripActions(selected)
 
   // Command Dock
-  rootEl.querySelectorAll('[data-select-seat]').forEach((btn) => {
-    btn.onclick = () => {
-      const sid = btn.dataset.selectSeat
-      selectSeat(sid)
-      ui.editingPurpose = false
-      ui.emptyDeskMenu = null
-      renderDynamic()
-    }
+  const showSeat = (id, drawer = null) => {
+    selectSeat(id)
+    ui.tab = 'office'
+    ui.activeDrawer = drawer
+    ui.emptyDeskMenu = null
+    renderDynamic()
+  }
+  rootEl.querySelectorAll('.seat-pill[data-select-seat], .desk-chip [data-select-seat]').forEach((btn) => {
+    btn.onclick = () => showSeat(btn.dataset.selectSeat)
   })
+  // The team list can refresh in place while the drawer stays open.
+  const overview = document.getElementById('slot-team-overview')
+  if (overview) overview.onclick = (event) => {
+    const config = event.target.closest('[data-drawer-config-seat]')
+    const row = event.target.closest('[data-select-seat]')
+    if (config) showSeat(config.dataset.drawerConfigSeat, 'settings')
+    else if (row) showSeat(row.dataset.selectSeat)
+  }
 
   const dockInput = document.getElementById('dock-task-input')
-  if (dockInput) {
-    bindRichComposer('dock', dockInput, selected?.seat.id, () => void dispatchFromDock(selected))
-  }
-  const sendBtn = document.getElementById('btn-send-task')
-  if (sendBtn) sendBtn.onclick = () => void dispatchFromDock(selected)
+  if (dockInput) bindRichComposer('dock', dockInput, selected?.seat.id)
 
-  const openMemoryBtn = document.getElementById('btn-open-memory')
-  if (openMemoryBtn && selected) {
-    openMemoryBtn.onclick = () => void openMemoryModalFor(selected.seat.id)
-  }
+  rootEl.querySelectorAll('#btn-open-memory, #drw-open-memory').forEach((btn) => {
+    btn.onclick = () => void openMemoryModalFor(selected.seat.id)
+  })
 
   const proposeAllBtn = document.getElementById('btn-propose-all-bots')
   if (proposeAllBtn) {
@@ -2043,25 +1855,23 @@ function bindAllEvents(selected) {
     }
   }
 
-  const openRulesBtn = document.getElementById('btn-open-rules')
-  if (openRulesBtn && selected) {
-    openRulesBtn.onclick = () => {
+  rootEl.querySelectorAll('#btn-open-rules, #drw-open-rules').forEach((btn) => {
+    btn.onclick = () => {
       ui.stewardTargetId = selected.seat.id
       ui.activeModal = 'rules'
       ui.activeDrawer = null
       ui.emptyDeskMenu = null
       renderDynamic()
     }
-  }
+  })
 
-  const dockGoto = document.getElementById('btn-dock-goto')
-  if (dockGoto && selected) {
-    dockGoto.onclick = async () => {
+  rootEl.querySelectorAll('#btn-dock-goto, #drw-open-chat').forEach((btn) => {
+    btn.onclick = async () => {
       const res = await req('studio.openEmployeeChat', { seatId: selected.seat.id })
       setBanner(res.message, !res.opened)
       renderDynamic()
     }
-  }
+  })
 
   const openSettingsBtn = document.getElementById('btn-open-settings')
   if (openSettingsBtn && selected) {
@@ -2108,46 +1918,12 @@ function bindAllEvents(selected) {
   }
 
   bindCubicleInteractiveControls()
-  bindBottomEmployeeConsoleEvents(selected)
   bindAnswerModalEvents()
   bindMemoryModalEvents(selected)
   bindRulesModalEvents(selected)
   bindSettingsDrawerEvents(selected)
   bindWorkflowEvents()
   bindHrPageEvents()
-}
-
-async function dispatchFromDock(selected) {
-  if (!selected) return
-  const readyAtts = ui.dockAttachments.filter((a) => !a.uploading && a.absPath)
-  if (ui.dockAttachments.some((a) => a.uploading)) {
-    setBanner('图片正在保存中，请稍候一秒再发送')
-    renderDynamic()
-    return
-  }
-  const text = ui.taskDraft.trim() || (readyAtts.length > 0 ? '请查看我附带的图片并按岗位职责分析处理' : '')
-  if (!text) return
-  closeSuggestMenu()
-  const useNewSession = ui.newSessionMode
-  const payloadAtts = stripAttachmentPreviews(readyAtts)
-  const handoff = computeHandoffToggleState([selected], snapshot.liveSeats, ui.dockHandoffOverride)
-  ui.dockHandoffOverride = null
-  ui.taskDraft = ''
-  ui.dockAttachments = []
-  ui.newSessionMode = false
-  setBanner(`已派给 ${selected.seat.name}，留在房间内等待回复…`)
-  renderDynamic()
-  const res = await req('studio.dispatchTask', {
-    seatId: selected.seat.id,
-    prompt: text,
-    ...(handoff.hasWorkflowLink ? { autoHandoff: handoff.enabled } : {}),
-    newSession: useNewSession,
-    focusWindow: false,
-    ...(payloadAtts.length > 0 ? { attachments: payloadAtts } : {})
-  })
-  snapshot = res.snapshot
-  setBanner(res.outcome.detail, !res.outcome.delivered)
-  renderDynamic()
 }
 
 function bindMemoryModalEvents(selected) {
@@ -2230,11 +2006,7 @@ function bindAnswerModalEvents() {
   }
 
   const fInput = document.getElementById('answer-followup-input')
-  if (fInput) {
-    bindRichComposer('followup', fInput, seatId, () => void sendFollowup(seatId))
-  }
-  const fBtn = document.getElementById('btn-answer-followup')
-  if (fBtn) fBtn.onclick = () => void sendFollowup(seatId)
+  if (fInput) bindRichComposer('followup', fInput, seatId)
 
   const hoBtn = document.getElementById('btn-answer-handoff')
   if (hoBtn) {
@@ -2251,32 +2023,126 @@ function bindAnswerModalEvents() {
   }
 }
 
-async function sendFollowup(seatId) {
-  const readyAtts = ui.followupAttachments.filter((a) => !a.uploading && a.absPath)
-  if (ui.followupAttachments.some((a) => a.uploading)) {
-    setBanner('图片正在保存中，请稍候一秒再发送')
-    renderDynamic()
+function syncComposerFeedback(target, meetingHint = '') {
+  const box = rootEl.querySelector(`[data-composer-box="${target}"]`)
+  if (!box) return
+  const busy = ui.sendingTarget === target
+  const error = ui.composerError?.target === target ? ui.composerError : null
+  const button = box.querySelector('.composer-send-btn')
+  button.disabled = busy
+  button.setAttribute('aria-busy', String(busy))
+  button.innerHTML = busy ? '<span class="spin-ring" aria-hidden="true"></span>' : '↑'
+  const status = box.querySelector('.composer-feedback, .meeting-target-hint')
+  status.classList.toggle('is-error', Boolean(error))
+  status.classList.toggle('is-sending', busy)
+  status.textContent = busy ? '发送中…' : error?.message || meetingHint
+  if (target === 'meeting') {
+    document.getElementById('meeting-mention-bar')?.classList.toggle('needs-target', Boolean(error?.missingTarget))
+  }
+}
+
+function composerError(target, message, missingTarget = false) {
+  ui.composerError = { target, message, missingTarget }
+  setBanner(message, true)
+  renderToast()
+  syncComposerFeedback(target)
+}
+
+// Both Enter and the arrow button use the same transaction. Only a confirmed
+// delivery may consume the submitted draft, attachments and one-shot options.
+async function sendComposer(target, seatId) {
+  if (ui.sendingTarget) {
+    if (ui.sendingTarget !== target) composerError(target, '上一条消息正在发送，请稍后再试')
     return
   }
-  const prompt =
-    ui.followupDraft.trim() || (readyAtts.length > 0 ? '请查看我附带的图片并继续分析处理' : '')
-  if (!prompt) return
+  const draft = getComposerTextarea(target)?.value ?? getComposerDraft(target)
+  setComposerDraft(target, draft)
   closeSuggestMenu()
-  const payloadAtts = stripAttachmentPreviews(readyAtts)
-  ui.followupDraft = ''
-  ui.followupAttachments = []
-  ui.activeModal = null
-  setBanner('已发送局内追问…')
-  renderDynamic()
-  const res = await req('studio.dispatchTask', {
-    seatId,
-    prompt,
-    focusWindow: false,
-    ...(payloadAtts.length > 0 ? { attachments: payloadAtts } : {})
-  })
-  snapshot = res.snapshot
-  setBanner(res.outcome.detail, !res.outcome.delivered)
-  renderDynamic()
+  const files = getComposerAttachments(target)
+  if (files.some((file) => file.uploading || !file.absPath)) {
+    return composerError(target, '图片正在保存中，请稍后再发送')
+  }
+  const prompt = draft.trim()
+  if (!prompt && !files.length) return composerError(target, '请输入要发送的内容')
+
+  let method = 'studio.dispatchTask'
+  let input
+  if (target === 'meeting') {
+    const { hasAll, seatIds } = extractMentionedSeatIds(prompt, snapshot.liveSeats)
+    if (!seatIds.length) return composerError(target, '请先点选上方 @员工', true)
+    const targets = snapshot.liveSeats.filter((ls) => seatIds.includes(ls.seat.id))
+    const handoff = computeHandoffToggleState(targets, snapshot.liveSeats, ui.meetingHandoffOverride)
+    method = 'studio.meetingSend'
+    input = {
+      prompt, targetSeatIds: seatIds, broadcastAll: hasAll,
+      ...(handoff.hasWorkflowLink ? { autoHandoff: handoff.enabled } : {}),
+      quoteMessageId: ui.meetingQuote?.id || null, newSession: ui.meetingNewSession
+    }
+  } else if (target === 'hr') {
+    method = 'studio.delegateToSteward'
+    input = {
+      instruction: prompt || '请查看我附带的图片并按要求处理人事与技能安排',
+      mode: 'general', newSession: ui.newSessionMode
+    }
+  } else if (target === 'dock') {
+    const selected = snapshot.liveSeats.find((ls) => ls.seat.id === seatId)
+    if (!selected) return composerError(target, '未找到该员工，请刷新后重试')
+    const handoff = computeHandoffToggleState([selected], snapshot.liveSeats, ui.dockHandoffOverride)
+    input = {
+      seatId, prompt: prompt || '请查看我附带的图片并按岗位职责分析处理',
+      ...(handoff.hasWorkflowLink ? { autoHandoff: handoff.enabled } : {}),
+      newSession: ui.newSessionMode, focusWindow: false
+    }
+  } else {
+    input = { seatId, prompt: prompt || '请查看我附带的图片并继续分析处理', focusWindow: false }
+  }
+  if (files.length) input.attachments = stripAttachmentPreviews(files)
+
+  const epoch = scopeEpoch
+  ui.composerError = null
+  ui.sendingTarget = target
+  setBanner(null)
+  renderToast()
+  syncComposerFeedback(target)
+  try {
+    const res = await req(method, input)
+    const outcome = res.outcome ?? res
+    if (res.snapshot) snapshot = res.snapshot
+    if (!outcome.delivered || res.failedSeatIds?.length) {
+      return composerError(target, outcome.detail || res.message || '发送失败，请稍后重试')
+    }
+
+    // Preserve edits and new uploads made while the request was in flight.
+    const current = getComposerTextarea(target)?.value ?? getComposerDraft(target)
+    setComposerDraft(target, current === draft ? '' : current)
+    setComposerAttachments(target, getComposerAttachments(target).filter((file) => !files.includes(file)))
+    if (target === 'meeting') {
+      ui.meetingHandoffOverride = null
+      ui.meetingHandoffTargetKey = ''
+      if (ui.meetingQuote?.id === input.quoteMessageId) ui.meetingQuote = null
+      ui.meetingNewSession = false
+      ui.meetingPinnedBottom = true
+    } else if (target === 'followup') {
+      if (ui.activeModal === 'answer' && ui.answerSeatId === seatId &&
+          !ui.followupDraft && !ui.followupAttachments.length) ui.activeModal = null
+    } else {
+      if (target === 'dock') ui.dockHandoffOverride = null
+      ui.newSessionMode = false
+    }
+    setBanner(res.message || outcome.detail || '已发送')
+  } catch (err) {
+    if (epoch !== scopeEpoch || err === staleScope) return
+    composerError(target, `发送失败：${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    if (epoch === scopeEpoch) {
+      ui.sendingTarget = null
+      if (ui.composerError?.target === target) syncComposerFeedback(target)
+      else {
+        renderDynamic()
+        if (target === 'meeting') scrollMeetingFeedToBottom(false)
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2299,6 +2165,14 @@ function getComposerDraft(targetKey) {
 }
 
 function setComposerDraft(targetKey, value) {
+  if (ui.composerError?.target === targetKey) {
+    if (ui.banner === ui.composerError.message) {
+      setBanner(null)
+      renderToast()
+    }
+    ui.composerError = null
+    if (targetKey !== 'meeting') syncComposerFeedback(targetKey)
+  }
   if (targetKey === 'dock') ui.taskDraft = value
   else if (targetKey === 'hr') ui.ruleDraft = value
   else if (targetKey === 'meeting') {
@@ -2687,8 +2561,7 @@ async function acceptSuggestItem(item) {
       ui.activeModal = 'rules'
       renderDynamic()
     } else if (item.action === 'open_hr') {
-      ui.tab = 'hr'
-      renderDynamic()
+      openHrPage('hr-gh-query')
     } else if (item.action === 'handoff' && selected) {
       const res = await req('studio.handoffOutput', {
         fromSeatId: selected.seat.id,
@@ -2895,7 +2768,13 @@ async function toggleVoiceFor(targetKey) {
   }
 }
 
-function bindRichComposer(targetKey, textarea, seatId, onSubmit) {
+function bindRichComposer(targetKey, textarea, seatId) {
+  const onSubmit = () => void sendComposer(targetKey, seatId)
+  const sendButton = textarea.closest('.composer-box').querySelector('.composer-send-btn')
+  sendButton.onmousedown = (e) => e.preventDefault()
+  sendButton.onclick = onSubmit
+  if (targetKey === 'meeting') syncMeetingMentionUiInPlace()
+  else syncComposerFeedback(targetKey)
   autoResizeTextarea(textarea, targetKey === 'followup' ? 40 : 46)
 
   textarea.oninput = () => {
@@ -3189,24 +3068,62 @@ function bindSettingsDrawerEvents(selected) {
   if (ui.activeDrawer !== 'settings' || !selected) return
   const seatId = selected.seat.id
 
-  const nInp = document.getElementById('drw-name')
-  if (nInp) {
-    nInp.onblur = async () => {
-      const name = nInp.value.trim()
-      if (!name || name === selected.seat.name) return
-      snapshot = await req('studio.updateSeat', { seatId, patch: { name } })
+  for (const [id, key] of [['drw-name', 'name'], ['drw-title', 'title'], ['drw-purpose', 'soulPurpose']]) {
+    const field = document.getElementById(id)
+    if (!field) continue
+    field.onblur = async () => {
+      const value = field.value.trim()
+      if ((!value && key !== 'soulPurpose') || value === selected.seat[key]) return
+      snapshot = await req('studio.updateSeat', { seatId, patch: { [key]: value } })
+      if (key === 'soulPurpose') {
+        setBanner('已保存岗位职责')
+        renderToast()
+      }
+      if (!isUserInteractingWithForm()) renderDynamic()
+    }
+    if (key !== 'soulPurpose') field.onkeydown = (e) => {
+      if (e.key === 'Enter' && !e.isComposing) field.blur()
+    }
+  }
+
+  const propose = document.getElementById('drw-propose-bot')
+  if (propose) {
+    propose.onclick = async () => {
+      propose.disabled = true
+      propose.textContent = '正在发起提议…'
+      const res = await req('studio.proposeOfficialBots', { seatIds: [seatId], openProposerChat: true })
+      snapshot = res.snapshot
+      setBanner(res.message, !res.delivered)
       renderDynamic()
     }
   }
-  const tInp = document.getElementById('drw-title')
-  if (tInp) {
-    tInp.onblur = async () => {
-      const title = tInp.value.trim()
-      if (!title || title === selected.seat.title) return
-      snapshot = await req('studio.updateSeat', { seatId, patch: { title } })
+
+  const bindBot = document.getElementById('drw-bind-bot')
+  if (bindBot) {
+    bindBot.onchange = async () => {
+      const botId = bindBot.value
+      if (!botId) return
+      const res = await req('studio.bindSeatToOfficialBot', { seatId, botId })
+      snapshot = res.snapshot
+      syncDefaults(snapshot)
+      setBanner(res.message)
       renderDynamic()
     }
   }
+
+  rootEl.querySelectorAll('#drw-add-skill, #drw-goto-hr').forEach((btn) => {
+    btn.onclick = () => {
+      if (!selected.seat.locked && selected.seat.roleId !== 'hr') ui.equipSeatId = seatId
+      openHrPage('hr-gh-query')
+    }
+  })
+  rootEl.querySelectorAll('[data-drw-rm-skill]').forEach((btn) => {
+    btn.onclick = async () => {
+      const res = await req('studio.removeSkill', { seatId, slug: btn.dataset.drwRmSkill })
+      snapshot = res.snapshot
+      renderDynamic()
+    }
+  })
 
   const agSel = document.getElementById('drw-agent')
   const modSel = document.getElementById('drw-model')
@@ -3315,15 +3232,6 @@ function bindSettingsDrawerEvents(selected) {
     }
   })
 
-  const openChat = document.getElementById('drw-open-chat')
-  if (openChat) {
-    openChat.onclick = async () => {
-      const res = await req('studio.openEmployeeChat', { seatId })
-      setBanner(res.message, !res.opened)
-      renderDynamic()
-    }
-  }
-
   const rmSeat = document.getElementById('drw-remove-seat')
   if (rmSeat) {
     rmSeat.onclick = async () => {
@@ -3425,7 +3333,7 @@ function bindWorkflowEvents() {
 }
 
 function bindHrPageEvents() {
-  if (MODE === 'sidebar' || ui.tab !== 'hr') return
+  if (ui.tab !== 'hr') return
   const targetSel = document.getElementById('hr-target-seat')
   if (targetSel) {
     targetSel.onchange = () => {
@@ -3715,7 +3623,7 @@ document.addEventListener('focusout', () => {
 })
 
 function handleReturnToStudioView() {
-  if (ui.selectedSeatId || (MODE !== 'sidebar' && ui.tab !== 'office')) return
+  if (ui.selectedSeatId || ui.tab !== 'office') return
   // If user is not actively browsing expanded older history, snap straight to the newest message!
   if (ui.meetingVisibleLimit <= MEETING_DEFAULT_LIMIT || ui.meetingPinnedBottom) {
     scrollMeetingFeedToBottom(false)

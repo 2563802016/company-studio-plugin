@@ -726,7 +726,7 @@ export class IsometricOfficeController {
       this.vp.insertBefore(this.flowSvg, this.overlay.nextSibling)
     }
     this.frustumH = BASE_FRUSTUM_H
-    this.camState = { theta: 0.46, targetTheta: 0.46, phi: 0.98, targetPhi: 0.98, zoom: 1, targetZoom: 1 }
+    this.camState = { theta: 0.24, targetTheta: 0.24, phi: 0.98, targetPhi: 0.98, zoom: 1, targetZoom: 1 }
     this.routeCurves = []
     this.routeAnchors = []
     this.flight = null
@@ -814,7 +814,7 @@ export class IsometricOfficeController {
     let lastX = 0
     let lastY = 0
     this.vp.addEventListener('pointerdown', (e) => {
-      if (e.target instanceof HTMLElement && e.target.closest('[data-office-ui]')) return
+      if (e.target.closest('[data-office-ui], button, input, select')) return
       dragging = true
       moved = 0
       lastX = e.clientX
@@ -854,7 +854,7 @@ export class IsometricOfficeController {
       'wheel',
       (e) => {
         e.preventDefault()
-        this.camState.targetZoom = Math.max(0.72, Math.min(1.8, this.camState.targetZoom - e.deltaY * 0.001))
+        this.zoom(-e.deltaY * 0.001)
       },
       { passive: false }
     )
@@ -1340,7 +1340,7 @@ export class IsometricOfficeController {
   }
 
   zoom(delta) {
-    this.camState.targetZoom = Math.max(0.72, Math.min(1.8, this.camState.targetZoom + delta))
+    this.camState.targetZoom = Math.max(0.55, Math.min(2.2, this.camState.targetZoom + delta))
   }
 
   triggerHandoffDemo() {

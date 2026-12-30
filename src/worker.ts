@@ -103,6 +103,28 @@ let activeVoiceManager: StudioVoiceManager | null = null
 const FIXED_HR_DEPT_ID = 'fixed_hr_room'
 const FIXED_HR_SEAT_ID = 'fixed_hr_seat'
 
+// Keep mention boundaries and name precedence in sync with ui/office-views.js.
+export function extractMeetingMentionTargets(text: string,
+  seats: readonly Pick<EmployeeSeat, 'id' | 'name' | 'locked' | 'roleId'>[], broadcastAll = false) {
+  const matched = new Set<string>()
+  let hasAll = broadcastAll
+  const names = seats.map(({ id, name }) => ({ id, name: name.toLowerCase() }))
+    .filter((s) => s.name).sort((a, b) => b.name.length - a.name.length)
+  // Require a boundary before @ and never split an ASCII identifier after a name.
+  for (const match of text.matchAll(/(?:^|(?![_@])[\s\p{P}])@([^\s@，。！？,!?：:、；;()（）\[\]【】]+)/gu)) {
+    const token = match[1].toLowerCase()
+    const fits = (name: string) => token.startsWith(name) && !/^\w/.test(token.slice(name.length))
+    const all = ['全员', 'all'].find(fits)
+    const seat = all ? undefined : names.find((s) => fits(s.name))
+    if (all) hasAll = true
+    if (seat) matched.add(seat.id)
+  }
+  if (hasAll) {
+    for (const seat of seats) if (!seat.locked && seat.roleId !== 'hr') matched.add(seat.id)
+  }
+  return { hasAll, seatIds: [...matched] }
+}
+
 // Keep worker and standalone panel previews identical, including legacy flattened replies.
 export function stripMarkdownForPreview(raw: string | null | undefined, maxLen = 260) {
   const text = String(raw ?? '')
@@ -642,11 +664,14 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   const unavailableBots = new Set<string>()
   let pollGraceUntil = 0
   let cliWarning: string | null = null
+  let lastMetadataFetchAt = 0
+  let metadataWarning: string | null = null
+  let inflightMetadata: Promise<void> | null = null
   let lastCliFetchAt = 0
   let inflightCliRefresh: Promise<void> | null = null
   let workingPollTimer: ReturnType<typeof setInterval> | null = null
   let pollInFlight = false
-  let recentDispatchUntil = 0
+  const recentlyDispatchedBots = new Map<string, number>()
   const previousSessionState = new Map<string, string>()
   const optimisticWorkingUntil = new Map<string, number>()
   const activeTaskNoteBySeat = new Map<string, string>()
@@ -1091,7 +1116,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     if (pollInFlight) return
     pollInFlight = true
     try {
-      await refreshCliData(true)
+      await refreshCliData('live')
       const keys = Object.keys(company.scopes).filter((key) => usable(company.scopes[key].meta))
       if (!keys.length) return
       const revision = company.companyRevision
@@ -1285,12 +1310,17 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     const items = new Map<string, BotWorkItemSummary[]>()
     const failed = new Set<string>()
     const byDispatch = new Map(workers.map((w) => [w.dispatchId, w]))
-    const needAll = workers.some((w) => w.active) || Date.now() < recentDispatchUntil
+    const needAll = workers.some((w) => w.active)
+    const now = Date.now()
+    for (const [name, until] of recentlyDispatchedBots) {
+      if (until <= now) recentlyDispatchedBots.delete(name)
+    }
     const names = new Set(company.seats.filter((s) => s.bindingKind === 'orca-bot' && s.botName).map((s) => s.botName!))
     for (const name of names) {
       const previous = cachedBotWorkByBot.get(name) ?? []
       // Confirm work omitted from the bounded worker list, but never re-query settled dispatches.
-      if (!needAll && !previous.some((i) => activeBotItem(i) && !byDispatch.has(i.dispatchId))) continue
+      if (!needAll && !recentlyDispatchedBots.has(name) &&
+          !previous.some((i) => activeBotItem(i) && !byDispatch.has(i.dispatchId))) continue
       try {
         items.set(name, await serialSubtaskCli(() => (sessions.fetchBotWorkList ?? fetchBotWorkList)(name)))
       } catch {
@@ -1309,20 +1339,36 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     for (const id of subtaskActivityByDispatch.keys()) if (!active.has(id)) subtaskActivityByDispatch.delete(id)
   }
 
-  async function refreshCliData(force = false): Promise<void> {
-    const hasModels = cachedCatalog.some((a) => a.models.length > 0)
-    const stale = Date.now() - lastCliFetchAt > 15000
-    if (!force && (hasModels || lastCliFetchAt) && !stale) {
-      return
-    }
-    if (inflightCliRefresh) {
-      return inflightCliRefresh
-    }
-    inflightCliRefresh = (async () => {
+  async function refreshMetadata(force: boolean) {
+    if (inflightMetadata) return inflightMetadata
+    if (!force && lastMetadataFetchAt && Date.now() - lastMetadataFetchAt < 60000) return
+    inflightMetadata = (async () => {
       const worktrees = await sessions.fetchWorktreePs?.() ?? []
       // Limit simultaneous CLI processes on Windows.
       const botsRes = await sessions.fetchOfficialBots?.(worktrees) ?? { bots: [], warning: null }
       const catRes = await sessions.fetchAgentCatalog?.() ?? { catalog: [], warning: null }
+      cachedWorktrees = worktrees
+      if (botsRes.bots.length > 0 || !botsRes.warning) {
+        cachedBots = botsRes.bots
+      }
+      if (catRes.catalog.some((a) => a.models.length > 0)) {
+        cachedCatalog = catRes.catalog
+      } else if (cachedCatalog.length === 0 && catRes.catalog.length > 0) {
+        cachedCatalog = catRes.catalog
+      }
+      metadataWarning = catRes.warning || botsRes.warning || null
+      lastMetadataFetchAt = Date.now()
+    })().finally(() => {
+      inflightMetadata = null
+    })
+    return inflightMetadata
+  }
+
+  async function refreshCliData(mode: 'live' | 'full' | boolean = false): Promise<void> {
+    await refreshMetadata(mode === 'full')
+    if (inflightCliRefresh) return inflightCliRefresh
+    if (!mode && lastCliFetchAt && Date.now() - lastCliFetchAt < 15000) return
+    inflightCliRefresh = (async () => {
       const runningSessions = await sessions.fetchRunningAgentSessions()
       try {
         const workers = await serialSubtaskCli(sessions.fetchOrchestrationWorkers ?? fetchOrchestrationWorkers)
@@ -1333,17 +1379,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         // An unavailable CLI is not evidence that previously running children have settled.
         workerListAvailable = false
       }
-      cachedWorktrees = worktrees
-      if (botsRes.bots.length > 0 || !botsRes.warning) {
-        cachedBots = botsRes.bots
-      }
-      if (catRes.catalog.some((a) => a.models.length > 0)) {
-        cachedCatalog = catRes.catalog
-      } else if (cachedCatalog.length === 0 && catRes.catalog.length > 0) {
-        cachedCatalog = catRes.catalog
-      }
       cachedSessions = runningSessions
-      cliWarning = catRes.warning || botsRes.warning ||
+      cliWarning = metadataWarning ||
         (!workerListAvailable || unavailableBots.size ? '子任务状态暂时不可用，等待重新同步' : null)
       lastCliFetchAt = Date.now()
     })().finally(() => {
@@ -1921,7 +1958,6 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     }
     let folder = seat.botFolderWorkspaceId
     if (seat.bindingKind === 'orca-bot') {
-      if (!folder) await refreshCliData(true)
       const bot = cachedBots.find((b) => b.id === seat.botId)
       folder = bot?.workspaceId || folder
       if (!seat.botName || !folder || !/^folder:\S+$/.test(folder)) {
@@ -2021,7 +2057,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       optimisticWorkingUntil.set(key, now + 20000)
       activeTaskNoteBySeat.set(key, taskTitle)
       await persist()
-      if (seat.bindingKind === 'orca-bot') recentDispatchUntil = now + 90000
+      if (seat.bindingKind === 'orca-bot' && seat.botName) recentlyDispatchedBots.set(seat.botName, now + 90000)
       ensureWorkingPoll(90000)
       if (steered) detail = `已实时插话发给「${seat.name}」（正在执行的任务将即时接收你的新指令）`
       return { delivered: true, sessionId, detail, steered }
@@ -2101,7 +2137,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     })
   }
 
-  await refreshCliData(true)
+  await refreshCliData('full')
   await loadState()
   await listScopes()
   await refreshSubtasks(cachedWorkers)
@@ -2113,7 +2149,10 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   orca.commands.register('open-hall', async () => (await openHallInMainEditor()).message)
   orca.commands.register('refresh-state', async () => {
     const meta = await bindScope({})
-    await schedule(null, () => broadcastUpdate(true, meta.scopeKey))
+    await schedule(null, async () => {
+      await refreshCliData('full')
+      return broadcastUpdate(false, meta.scopeKey)
+    })
     return '已刷新工作室状态'
   })
   orca.events.on('agent.status.changed', () => ensureWorkingPoll(10000))
@@ -2126,7 +2165,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
 
   handle('studio.resolveScope', async (_, scopeKey) => company.scopes[scopeKey].meta)
   async function refreshSnapshot(scopeKey: string, refreshCli: boolean) {
-    if (refreshCli) await refreshCliData(true)
+    if (refreshCli) await refreshCliData('full')
     else if (Date.now() - lastCliFetchAt > 15000) {
       void refreshCliData(true)
         .then(() => schedule(scopeKey, () => broadcastUpdate(false, scopeKey)))
@@ -2327,7 +2366,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   })
 
   handle('studio.assignBot', async ({ botId, departmentId, roleId }, scopeKey) => {
-    await refreshCliData(true)
+    await refreshCliData('full')
     const cur = projectState(scopeKey)
     const bot = cachedBots.find((b) => b.id === botId)
     if (!bot) return buildSnapshot(false, scopeKey)
@@ -2564,7 +2603,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       `安人事执行：${content.slice(0, 28)}`,
       { focusWindow: false, newSession, attachments, hrTargetSeat: targetSeat }
     )
-    const snapshot = await broadcastUpdate(true, scopeKey)
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return {
       snapshot,
       outcome,
@@ -2670,33 +2709,15 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     const rawPrompt = String(input?.prompt ?? '').trim()
     const attachments = Array.isArray(input?.attachments) ? input.attachments : []
     const prompt = rawPrompt || (attachments.length > 0 ? '请查看附带的图片并按要求推进处理' : '')
-    const seatByName = new Map(cur.seats.map((s) => [s.name.toLowerCase(), s]))
     const explicitIds = Array.isArray(input?.targetSeatIds) ? input.targetSeatIds : []
-    const parsedIds: string[] = []
-    for (const match of prompt.matchAll(/@([^\s@，。！？,!?]+)/g)) {
-      const token = String(match[1] || '').trim()
-      if (token === '全员' || token.toLowerCase() === 'all') {
-        for (const seat of cur.seats) {
-          if (!seat.locked && seat.roleId !== 'hr') parsedIds.push(seat.id)
-        }
-        continue
-      }
-      const seat = seatByName.get(token.toLowerCase())
-      if (seat) parsedIds.push(seat.id)
-    }
-    const hasAll = Boolean(input?.broadcastAll) || /@全员|@all\b/i.test(prompt)
-    if (hasAll) {
-      for (const seat of cur.seats) {
-        if (!seat.locked && seat.roleId !== 'hr') parsedIds.push(seat.id)
-      }
-    }
+    const { seatIds: parsedIds } = extractMeetingMentionTargets(prompt, cur.seats, Boolean(input.broadcastAll))
     const targetIds = [...new Set([...explicitIds, ...parsedIds])].filter((id) =>
       cur.seats.some((s) => s.id === id)
     )
-    if (targetIds.length === 0) {
+    if (!prompt || targetIds.length === 0) {
       return {
         delivered: false,
-        detail: '请先点选上方 @员工 或输入 @ 指定执行人',
+        detail: prompt ? '请先点选上方 @员工 或输入 @ 指定执行人' : '请输入要发送的内容',
         deliveredSeatIds: [],
         failedSeatIds: [],
         snapshot: await buildSnapshot(false, scopeKey)
@@ -2752,6 +2773,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     const steeredNames: string[] = []
     const deliveredSeatIds: string[] = []
     const failedSeatIds: string[] = []
+    const failures: string[] = []
     for (const seat of targets) {
       const latestState = projectState(scopeKey)
       const freshSeat = latestState.seats.find((s) => s.id === seat.id) ?? seat
@@ -2772,19 +2794,22 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       )
       if (outcome.steered) steeredNames.push(seat.name)
       if (outcome.delivered) deliveredSeatIds.push(seat.id)
-      else failedSeatIds.push(seat.id)
+      else {
+        failedSeatIds.push(seat.id)
+        failures.push(`${seat.name}：${outcome.detail || '请检查会话或项目工作区状态'}`)
+      }
     }
-    const snapshot = await broadcastUpdate(true, scopeKey)
+    const snapshot = await broadcastUpdate(false, scopeKey)
     const names = targets
       .filter((t) => deliveredSeatIds.includes(t.id))
       .map((t) => t.name)
       .join('、')
+    const steering = steeredNames.length ? `，已实时插话发给「${steeredNames.join('、')}」` : ''
+    const success = names ? `已派发给 ${names}${steering}，回复将自动汇入会议室` : ''
+    const failure = failures.length ? `派发失败：${failures.join('；')}` : ''
     return {
       delivered: deliveredSeatIds.length > 0,
-      detail:
-        deliveredSeatIds.length > 0
-          ? `已派发给 ${names}${steeredNames.length ? `，已实时插话发给「${steeredNames.join('、')}」` : ''}${failedSeatIds.length > 0 ? `（另有 ${failedSeatIds.length} 位派发失败）` : ''}，回复将自动汇入会议室`
-          : '派发失败，请检查所选员工的会话或项目工作区状态',
+      detail: [success, failure].filter(Boolean).join('。'),
       deliveredSeatIds,
       failedSeatIds,
       snapshot
@@ -2839,7 +2864,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       decisionState: 'forwarded'
     })
     await saveState(scopeKey, next)
-    const snapshot = await broadcastUpdate(true, scopeKey)
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return { outcome, snapshot }
   })
 
@@ -2918,7 +2943,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       focusWindow,
       attachments
     })
-    const snapshot = await broadcastUpdate(true, scopeKey)
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return { outcome, snapshot }
   })
 
@@ -2997,7 +3022,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       decisionState: 'forwarded'
     })
     await saveState(scopeKey, withHandoff)
-    const snapshot = await broadcastUpdate(true, scopeKey)
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return { outcome, snapshot }
   })
 
@@ -3263,7 +3288,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   })
 
   handle('studio.bindSeatToOfficialBot', async ({ seatId, botId }, scopeKey) => {
-    await refreshCliData(true)
+    await refreshCliData('full')
     const cur = projectState(scopeKey)
     const { employeesRoot } = await readSettings()
     const seat = cur.seats.find((s) => s.id === seatId)
@@ -3303,7 +3328,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   })
 
   handle('studio.syncOfficialBots', async (_, scopeKey) => {
-    await refreshCliData(true)
+    await refreshCliData('full')
     const cur = projectState(scopeKey)
     const res = await autoLinkOfficialBots(scopeKey, cur)
     const snapshot = await broadcastUpdate(false, scopeKey)
@@ -3318,7 +3343,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
   })
 
   handle('studio.proposeOfficialBots', async (input, scopeKey) => {
-    await refreshCliData(true)
+    await refreshCliData('full')
     const cur = projectState(scopeKey)
     const unbound = cur.seats.filter((s) => s.bindingKind !== 'orca-bot')
     const requestedIds = Array.isArray(input?.seatIds) && input.seatIds.length > 0 ? new Set(input.seatIds) : null

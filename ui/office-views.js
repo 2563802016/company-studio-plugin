@@ -342,16 +342,13 @@ export function renderDockNotifications(snap, selected, compact = false) {
     `
       )
       .join('')}
-  `
+  `.trim()
 }
 
-export function renderEmployeeResult(snap, sel, compact, collapsed) {
-  const reply = sel?.lastOutputFull || sel?.lastOutputPreview
-  if (!reply) return ''
+export function renderEmployeeResultHead(snap, sel, compact, collapsed) {
   const seat = sel.seat
   const next = !compact && seat.nextSeatId && snap.liveSeats.find((s) => s.seat.id === seat.nextSeatId)
-  return `<article class="employee-result-card">
-    <header class="employee-result-head">
+  return `<header class="employee-result-head">
       <span class="employee-result-title">
         <span class="status-dot" style="background:${departmentAccent(seat.look?.outfitColor)}"></span>
         <strong class="truncate">${esc(seat.name)} 最新结果</strong>
@@ -365,14 +362,21 @@ export function renderEmployeeResult(snap, sel, compact, collapsed) {
         ${next ? `<button type="button" class="pill-btn" id="btn-quick-handoff">交给 ${esc(next.seat.name)} →</button>` : ''}
         <button type="button" class="pill-btn" id="btn-toggle-result" aria-controls="employee-result-body" aria-expanded="${!collapsed}">${collapsed ? '展开 ▾' : '收起 ▴'}</button>
       </div>
-    </header>
+    </header>`
+}
+
+export function renderEmployeeResult(snap, sel, compact, collapsed) {
+  const reply = sel?.lastOutputFull || sel?.lastOutputPreview
+  if (!reply) return ''
+  return `<article class="employee-result-card">
+    ${renderEmployeeResultHead(snap, sel, compact, collapsed)}
     <div id="employee-result-body" class="employee-result-body md-content"${collapsed ? ' hidden' : ''}>${renderSafeMarkdown(reply)}</div>
   </article>`
 }
 
 export function renderDockLiveFeedback(snap, selected, compact = false, collapsed = false) {
-  return `<div id="slot-dock-alerts">${renderDockNotifications(snap, selected, compact)}</div>
-    <div id="slot-employee-result">${renderEmployeeResult(snap, selected, compact, collapsed)}</div>`
+  return `<div id="slot-employee-result">${renderEmployeeResult(snap, selected, compact, collapsed)}</div>
+    <div id="slot-dock-alerts">${renderDockNotifications(snap, selected, compact)}</div>`
 }
 
 export function employeePlaceholder(sel) {
@@ -550,7 +554,7 @@ export function renderOfficialBotSyncBar(snap, ui, compact = false) {
   `
 }
 
-function renderUnifiedSeatPillRow(snap, selected, compact) {
+function renderUnifiedSeatPillRow(snap, selected) {
   const seats = snap.liveSeats ?? []
   const isMeeting = !selected
   const unread = snap.meetingUnreadCount || 0
@@ -598,17 +602,6 @@ function renderUnifiedSeatPillRow(snap, selected, compact) {
           `
         })
         .join('')}
-      <button type="button" class="seat-pill-bot" id="btn-empty-hire">＋ 添加员工</button>
-      ${
-        !compact
-          ? (snap.unassignedBots ?? [])
-              .map(
-                (b) =>
-                  `<button type="button" class="seat-pill-bot" data-assign-bot="${esc(b.id)}" title="拉入左侧官方 Bot 到 2.5D 办公室">＋ Bot:${esc(b.name)}</button>`
-              )
-              .join('')
-          : ''
-      }
     </div>
   `
 }
@@ -622,20 +615,33 @@ function formatMsgTime(ts) {
   }
 }
 
-export function extractMentionedSeatIds(draft, liveSeats) {
-  const text = String(draft || '')
-  const matched = new Set()
-  const hasAll = /(?:^|\s)@(?:全员|all)(?=\s|$|[，。！？,!?])/i.test(text)
-  if (hasAll) {
-    for (const ls of liveSeats) {
-      if (!ls.seat.locked && ls.seat.roleId !== 'hr') matched.add(ls.seat.id)
-    }
+// Keep token matching in sync with extractMeetingMentionTargets in src/worker.ts.
+// The ranges let the mention chips remove just the name, preserving adjacent prose.
+export function* meetingMentions(text, seats) {
+  const names = seats.map(({ id, name }) => ({ id, name: name.toLowerCase() }))
+    .filter((s) => s.name).sort((a, b) => b.name.length - a.name.length)
+  // Require a boundary before @ and never split an ASCII identifier after a name.
+  for (const match of text.matchAll(/(?:^|(?![_@])[\s\p{P}])@([^\s@，。！？,!?：:、；;()（）\[\]【】]+)/gu)) {
+    const token = match[1].toLowerCase()
+    const fits = (name) => token.startsWith(name) && !/^\w/.test(token.slice(name.length))
+    const all = ['全员', 'all'].find(fits)
+    const seat = all ? undefined : names.find((s) => fits(s.name))
+    if (!all && !seat) continue
+    const start = match.index + match[0].indexOf('@')
+    yield { id: all ? 'all' : seat.id, start, end: start + 1 + (all || seat.name).length }
   }
-  const byName = new Map(liveSeats.map((ls) => [ls.seat.name.toLowerCase(), ls.seat.id]))
-  for (const m of text.matchAll(/@([^\s@，。！？,!?]+)/g)) {
-    const token = String(m[1] || '').trim().toLowerCase()
-    const id = byName.get(token)
-    if (id) matched.add(id)
+}
+
+export function extractMentionedSeatIds(draft, liveSeats) {
+  const seats = liveSeats.map((ls) => ls.seat)
+  const matched = new Set()
+  let hasAll = false
+  for (const { id } of meetingMentions(String(draft || ''), seats)) {
+    if (id === 'all') hasAll = true
+    else matched.add(id)
+  }
+  if (hasAll) {
+    for (const seat of seats) if (!seat.locked && seat.roleId !== 'hr') matched.add(seat.id)
   }
   return { hasAll, seatIds: [...matched] }
 }
@@ -922,8 +928,7 @@ export function renderMeetingDock(snap, ui, compact = false) {
 
   return `
     <div class="command-dock meeting-dock">
-      ${renderUnifiedSeatPillRow(snap, null, compact)}
-      ${renderOfficialBotSyncBar(snap, ui, compact)}
+      ${renderUnifiedSeatPillRow(snap, null)}
 
       <div class="meeting-room-card">
         <div class="meeting-room-head">
@@ -974,12 +979,12 @@ export function renderMeetingDock(snap, ui, compact = false) {
           </div>
         </div>
 
-        <div id="slot-meeting-working" class="meeting-working-strip">${renderMeetingWorkingMarkup(snap, compact)}</div>
-
         <div class="meeting-feed-wrap">
           <div id="slot-meeting-feed" class="meeting-feed">${renderMeetingFeedMarkup(snap, ui, compact)}</div>
           <button type="button" class="meeting-new-pill" id="btn-meeting-scroll-bottom" style="display:none;">↓ 回到最新</button>
         </div>
+
+        <div id="slot-meeting-working" class="meeting-working-strip">${renderMeetingWorkingMarkup(snap, compact)}</div>
 
         <div class="meeting-mention-bar" id="meeting-mention-bar">
           <button type="button" class="mention-chip all-chip${hasAll ? ' active' : ''}" data-meeting-mention="all" title="点选或取消 @全员">@全员</button>
@@ -1041,7 +1046,7 @@ export function renderMeetingDock(snap, ui, compact = false) {
               </span>
             </div>
             <div class="composer-tools-right">
-              <span class="meeting-target-hint" id="meeting-target-hint">${mentionedIds.length > 0 ? `将发给 ${mentionedIds.length} 人` : '请点选 @员工'}</span>
+              <span class="meeting-target-hint" id="meeting-target-hint" role="status">${mentionedIds.length > 0 ? `将发给 ${mentionedIds.length} 人` : '请点选 @员工'}</span>
               <span class="composer-voice-wrap" id="voice-wrap-meeting">${renderVoiceControlMarkup(ui.voice, 'meeting')}</span>
               <button type="button" class="composer-send-btn" id="btn-meeting-send" title="发送会议室指令（Enter）">↑</button>
             </div>
@@ -1060,11 +1065,12 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
   const skillCount = sel?.installedSkills?.length || 0
   const activeProjName = snap.activeScope.workspaceName
   const modelPillText = sel?.modelDisplayLabel || sel?.seat.model || sel?.seat.agent || '默认模型'
+  const shortcuts = `<button type="button" class="icon-btn" id="btn-open-settings" title="员工配置">⚙</button>
+    ${compact ? '' : '<button type="button" class="icon-btn" id="btn-dock-goto" title="前往原对话窗口">↗</button>'}`
 
   return `
     <div class="command-dock">
-      ${renderUnifiedSeatPillRow(snap, sel, compact)}
-      ${renderOfficialBotSyncBar(snap, ui, compact)}
+      ${renderUnifiedSeatPillRow(snap, sel)}
 
       <div id="slot-dock-live">${renderDockLiveFeedback(snap, sel, compact, ui.resultCollapsed)}</div>
 
@@ -1105,11 +1111,8 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
                 ${ui.modelPopoverOpen ? renderComposerModelPopover(snap, sel.seat) : ''}
               </div>
               <span class="composer-voice-wrap" id="voice-wrap-hr">${renderVoiceControlMarkup(ui.voice, 'hr')}</span>
-              ${
-                !compact
-                  ? '<button type="button" class="icon-btn" style="width:28px;height:28px;" id="btn-dock-goto" title="前往安人事对话详情">↗</button>'
-                  : ''
-              }
+              ${shortcuts}
+              <span class="composer-feedback" role="status"></span>
               <button type="button" class="composer-send-btn" id="btn-dock-hr-send" title="交给安人事自由执行（留在房间内）">↑</button>
             </div>
           </div>
@@ -1159,509 +1162,14 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
                 ${ui.modelPopoverOpen ? renderComposerModelPopover(snap, sel.seat) : ''}
               </div>
               <span class="composer-voice-wrap" id="voice-wrap-dock">${renderVoiceControlMarkup(ui.voice, 'dock')}</span>
-              ${
-                compact
-                  ? '<button type="button" class="icon-btn" style="width:28px;height:28px;" id="btn-open-settings" title="更多设置">⚙</button>'
-                  : '<button type="button" class="icon-btn" style="width:28px;height:28px;" id="btn-dock-goto" title="前往原对话窗口">↗</button>'
-              }
+              ${shortcuts}
+              <span class="composer-feedback" role="status"></span>
               <button type="button" class="composer-send-btn" id="btn-send-task" title="发送（留在房间内，不跳转窗口）">↑</button>
             </div>
           </div>
         </div>
       `
       }
-    </div>
-  `
-}
-
-/** Minimalist bottom dual console: Left = Living Cubicles & Desks, Right = Team Overview (in Meeting Hall) or Employee Console */
-export function renderBottomWorkspace(snap, selected, ui) {
-  const depts = [...snap.state.departments].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-  const sel = selected ?? null
-  const otherSeats = sel
-    ? snap.liveSeats.filter(
-        (s) => s.seat.id !== sel.seat.id && !s.seat.locked && s.seat.roleId !== 'hr'
-      )
-    : []
-  const nextSeat =
-    sel?.seat.nextSeatId ? snap.liveSeats.find((s) => s.seat.id === sel.seat.nextSeatId) ?? null : null
-  const globalProjName = snap.activeScope.workspaceName
-
-  const leftCubiclesHtml = `
-    <div class="surface-card" style="padding:13px 14px;gap:10px;">
-      <div class="card-title">
-        <span>隔间与活工位</span>
-        <div style="display:flex;gap:6px;align-items:center;">
-          <button type="button" class="pill-btn" id="btn-toggle-inline-dept">＋ 隔间</button>
-        </div>
-      </div>
-
-      ${
-        ui.addingDeptInline
-          ? `
-        <div class="inline-add-row">
-          <input class="input" id="inline-new-dept" value="${esc(ui.newDeptName)}" placeholder="输入隔间名称…" />
-          <button type="button" class="pill-btn primary" id="btn-inline-add-dept">创建</button>
-        </div>
-      `
-          : ''
-      }
-
-      ${
-        depts.length === 0
-          ? '<div class="empty-hint">暂无隔间，点右上角新增</div>'
-          : `
-        <div class="cubicle-grid">
-          ${depts
-            .map((dept) => {
-              const isLockedDept = Boolean(dept.locked)
-              const cap = isLockedDept ? 1 : Math.max(1, Math.min(6, Number(dept.capacity) || 2))
-              const seatsInDept = snap.liveSeats.filter((s) => s.seat.departmentId === dept.id)
-              const slots = Array.from({ length: cap }, (_, slotIndex) => ({
-                slotIndex,
-                occ: seatsInDept.find((s) => s.seat.seatIndex === slotIndex) ?? null
-              }))
-              return `
-                <div class="cubicle-card${sel?.seat.departmentId === dept.id ? ' highlight' : ''}">
-                  <div class="cubicle-head">
-                    <span class="room-dot" style="background:${departmentAccent(dept.accent)}"></span>
-                    ${
-                      isLockedDept
-                        ? `<strong style="font-size:13px;flex:1;">${esc(dept.name)}</strong><span class="gh-badge">固定</span>`
-                        : `
-                      <input
-                        type="text"
-                        class="cubicle-name-input"
-                        data-dept-rename="${esc(dept.id)}"
-                        value="${esc(dept.name)}"
-                      />
-                      <div class="stepper" title="增减工位">
-                        <button type="button" data-dept-cap-delta="${esc(dept.id)}" data-delta="-1" ${cap <= Math.max(1, seatsInDept.length) ? 'disabled style="opacity:0.32"' : ''}>－</button>
-                        <span>${cap}</span>
-                        <button type="button" data-dept-cap-delta="${esc(dept.id)}" data-delta="1" ${cap >= 6 ? 'disabled style="opacity:0.32"' : ''}>＋</button>
-                      </div>
-                      <button type="button" class="chip-x" title="删除隔间" data-dept-delete="${esc(dept.id)}">×</button>
-                    `
-                    }
-                  </div>
-
-                  <div class="desk-chip-list">
-                    ${slots
-                      .map(({ slotIndex, occ }) =>
-                        occ
-                          ? `
-                        <div
-                          class="desk-chip${sel?.seat.id === occ.seat.id ? ' selected-chip' : ''}"
-                          ${occ.seat.locked ? '' : `draggable="true" data-drag-seat="${esc(occ.seat.id)}" data-drop-dept="${esc(dept.id)}" data-drop-slot="${slotIndex}"`}
-                          data-select-seat="${esc(occ.seat.id)}"
-                          style="${sel?.seat.id === occ.seat.id ? 'background:var(--espresso);color:var(--cream);border-color:var(--espresso);' : ''}${occ.seat.locked ? 'cursor:pointer;' : ''}"
-                          title="${occ.seat.locked ? '固定人事岗位' : '点击选中 · 拖动换座'}"
-                        >
-                          <span class="status-dot" style="background:${esc(occ.seat.look.outfitColor || '#7cb5ec')}"></span>
-                          <span>${esc(occ.seat.name)}</span>
-                          ${
-                            occ.seat.locked
-                              ? ''
-                              : `<button type="button" class="chip-x" style="${sel?.seat.id === occ.seat.id ? 'color:rgba(255,252,247,0.75);' : ''}" title="移出工位" data-vacate-seat="${esc(occ.seat.id)}">×</button>`
-                          }
-                        </div>
-                      `
-                          : `
-                        <div
-                          class="desk-chip empty"
-                          data-drop-dept="${esc(dept.id)}"
-                          data-drop-slot="${slotIndex}"
-                        >
-                          <button type="button" data-hire-slot-dept="${esc(dept.id)}" style="font-size:11.5px;color:inherit;">＋</button>
-                          <button
-                            type="button"
-                            class="chip-x"
-                            title="${cap <= 1 ? '删隔间' : '删工位'}"
-                            data-del-slot-dept="${esc(dept.id)}"
-                            data-del-slot-idx="${slotIndex}"
-                            data-del-slot-last="${cap <= 1 ? '1' : '0'}"
-                          >×</button>
-                        </div>
-                      `
-                      )
-                      .join('')}
-                  </div>
-                </div>
-              `
-            })
-            .join('')}
-        </div>
-      `
-      }
-    </div>
-  `
-
-  if (!sel) {
-    const working = snap.liveSeats.filter((s) => s.liveStatus === 'working').length
-    const unread = snap.meetingUnreadCount || 0
-    const rows = snap.liveSeats
-      .map((ls) => {
-        const nextName = ls.seat.nextSeatId
-          ? snap.liveSeats.find((x) => x.seat.id === ls.seat.nextSeatId)?.seat.name
-          : null
-        const dotCol =
-          ls.liveStatus === 'working'
-            ? '#0ea5e9'
-            : ls.liveStatus === 'replied'
-              ? '#229662'
-              : ls.liveStatus === 'approval'
-                ? '#d98824'
-                : '#b5a898'
-        return `
-          <button type="button" class="team-overview-row" data-select-seat="${esc(ls.seat.id)}">
-            <span class="seat-avatar" style="background:${esc(ls.seat.look.outfitColor || '#7cb5ec')}">${esc(ls.seat.name.slice(0, 1))}</span>
-            <span class="team-overview-main">
-              <span style="display:flex;align-items:center;gap:5px;">
-                <strong>${esc(ls.seat.name)}</strong>
-                ${ls.isOfficialBot ? '<span class="bot-badge">BOT</span>' : ''}
-                ${nextName ? `<span class="team-route-mini">→ ${esc(nextName)}</span>` : ''}
-              </span>
-              <small>${esc(ls.department.name)} · ${esc(ls.seat.title)} · ${ls.installedSkills.length} 技能 · ${ls.activeRuleCount} 规则</small>
-            </span>
-            <span class="team-overview-status">
-              <span class="status-dot" style="background:${dotCol}"></span>
-              <span>${esc(ls.liveBubbleText)}</span>
-            </span>
-          </button>
-        `
-      })
-      .join('')
-    return `
-      <div class="bottom-workspace">
-        ${leftCubiclesHtml}
-        <div class="surface-card" style="padding:13px 14px;gap:10px;">
-          <div class="card-title">
-            <span>团队状态总览</span>
-            <span class="gh-badge">点员工进入单人设置</span>
-          </div>
-          <div class="team-overview-kpis">
-            <div><strong>${snap.liveSeats.length}</strong><span>在岗员工</span></div>
-            <div><strong>${working}</strong><span>工作中</span></div>
-            <div><strong>${unread}</strong><span>待处理汇报</span></div>
-          </div>
-          <div class="team-overview-list">${rows || '<div class="empty-hint">暂无员工</div>'}</div>
-        </div>
-      </div>
-    `
-  }
-
-  const { seat, installedSkills } = sel
-  const isFixedHr = Boolean(seat.locked || seat.roleId === 'hr')
-  const { agents, activeAgent, models, activeModel, efforts } = getModelPickerOptions(
-    snap.agentCatalog,
-    seat.agent,
-    seat.model,
-    seat.effort
-  )
-
-  const rightConsoleHtml = isFixedHr
-    ? `
-    <div class="surface-card" style="padding:13px 14px;gap:11px;">
-      <div class="emp-console-head">
-        <div class="emp-console-id">
-          <span class="seat-avatar" style="width:28px;height:28px;font-size:12.5px;background:#229662">安</span>
-          <strong style="font-size:14px;">${esc(seat.name)}</strong>
-          ${
-            sel.isOfficialBot
-              ? `<span class="bot-badge">✓ 左侧官方 Bot · ${esc(seat.botName || seat.name)}</span>`
-              : '<span class="bot-badge pending">待转官方 Bot</span>'
-          }
-        </div>
-        <div style="display:flex;gap:5px;align-items:center;">
-          <button type="button" class="pill-btn" id="con-open-memory">🧠 记忆</button>
-          <button type="button" class="pill-btn" id="con-open-settings">外观</button>
-        </div>
-      </div>
-
-      <div style="font-size:12px;color:var(--muted);">
-        ${
-          sel.isOfficialBot
-            ? '已接入 Orca 官方 Bot！现在你吩咐她招人时，她可直接发起官方 Create bot 卡片并自动配齐技能包与记忆。'
-            : '全能人事总管：转为左侧官方 Bot 后，你吩咐她招人即可直接弹出 Orca 官方 Create bot 卡片并同步全套记忆与 MCP。'
-        }
-      </div>
-
-      ${
-        !sel.isOfficialBot
-          ? `
-        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-          <button type="button" class="pill-btn mint" id="con-propose-bot">✦ 转为左侧官方 Bot</button>
-          ${
-            (snap.unassignedBots ?? []).length > 0
-              ? `
-            <select class="select" id="con-bind-bot" style="width:auto;max-width:190px;padding:4px 8px;font-size:11.5px;">
-              <option value="">或绑定已有官方 Bot…</option>
-              ${snap.unassignedBots
-                .map((b) => `<option value="${esc(b.id)}">绑定「${esc(b.name)}」</option>`)
-                .join('')}
-            </select>
-          `
-              : ''
-          }
-        </div>
-      `
-          : ''
-      }
-
-      <div class="compact-grid-4" style="grid-template-columns:repeat(3,minmax(0,1fr));">
-        <div class="field-group">
-          <div class="field-label">引擎</div>
-          <select class="select" id="con-agent">
-            ${agents
-              .map(
-                (a) =>
-                  `<option value="${esc(a.id)}" ${a.id === activeAgent.id ? 'selected' : ''}>${esc(a.name)}</option>`
-              )
-              .join('')}
-          </select>
-        </div>
-        <div class="field-group">
-          <div class="field-label">模型</div>
-          <select class="select" id="con-model">
-            ${
-              models.length > 0
-                ? models
-                    .map(
-                      (m) =>
-                        `<option value="${esc(m.id)}" ${m.id === activeModel?.id ? 'selected' : ''}>${esc(m.label)}</option>`
-                    )
-                    .join('')
-                : '<option value="">默认</option>'
-            }
-          </select>
-        </div>
-        <div class="field-group">
-          <div class="field-label">思考</div>
-          <select class="select" id="con-effort" ${efforts.length === 0 ? 'disabled' : ''}>
-            ${
-              efforts.length > 0
-                ? efforts
-                    .map(
-                      (e) =>
-                        `<option value="${esc(e.value)}" ${e.value === (seat.effort || activeModel?.defaultEffort) ? 'selected' : ''}>${esc(e.label)}</option>`
-                    )
-                    .join('')
-                : '<option value="">标准</option>'
-            }
-          </select>
-        </div>
-      </div>
-
-      <div style="display:flex;gap:7px;flex-wrap:wrap;">
-        <button type="button" class="pill-btn primary" id="con-goto-hr">去给员工淘 GitHub 技能 →</button>
-        <button type="button" class="pill-btn" id="btn-empty-hire-right">＋ 添加业务员工</button>
-      </div>
-    </div>
-  `
-    : `
-    <div class="surface-card" style="padding:13px 14px;gap:11px;">
-      <div class="emp-console-head">
-        <div class="emp-console-id">
-          <span class="seat-avatar" style="width:28px;height:28px;font-size:12.5px;background:${esc(seat.look.outfitColor || '#7cb5ec')}">${esc(seat.name.slice(0, 1))}</span>
-          <strong style="font-size:14px;">${esc(seat.name)}</strong>
-          <input
-            type="text"
-            class="inline-title-input"
-            id="con-title"
-            value="${esc(seat.title)}"
-            placeholder="自定义岗位"
-            title="点击修改岗位名称"
-          />
-          ${
-            sel.isOfficialBot
-              ? '<span class="bot-badge" title="已接入左侧 Orca 官方 Bot（含原生长期记忆）">✓ 官方 Bot</span>'
-              : '<span class="bot-badge pending">待转 Bot</span>'
-          }
-          ${
-            sel.scopedSessionShortId
-              ? `<span class="session-tag" title="本项目独立会话：${esc(sel.scopedSessionId || '')}">#${esc(sel.scopedSessionShortId)}</span>`
-              : ''
-          }
-        </div>
-        <div style="display:flex;gap:5px;align-items:center;">
-          <button type="button" class="pill-btn" id="con-open-memory" title="查看或编辑长期记忆 MEMORY.md">🧠 记忆</button>
-          <button type="button" class="pill-btn" id="con-toggle-purpose">职责</button>
-          <button type="button" class="pill-btn" id="con-open-settings" title="更多设置">外观</button>
-          <button type="button" class="pill-btn danger" id="con-remove-seat">移除</button>
-        </div>
-      </div>
-
-      ${
-        !sel.isOfficialBot
-          ? `
-        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-          <button type="button" class="pill-btn mint" id="con-propose-bot">✦ 转为左侧官方 Bot（迁移技能+启用原生记忆）</button>
-          ${
-            (snap.unassignedBots ?? []).length > 0
-              ? `
-            <select class="select" id="con-bind-bot" style="width:auto;max-width:190px;padding:4px 8px;font-size:11.5px;">
-              <option value="">或绑定已有官方 Bot…</option>
-              ${snap.unassignedBots
-                .map((b) => `<option value="${esc(b.id)}">绑定「${esc(b.name)}」</option>`)
-                .join('')}
-            </select>
-          `
-              : ''
-          }
-        </div>
-      `
-          : ''
-      }
-
-      ${
-        ui.editingPurpose
-          ? `
-        <div class="field-group">
-          <textarea class="textarea" id="con-purpose" style="min-height:54px;" placeholder="岗位职责说明…">${esc(seat.soulPurpose)}</textarea>
-        </div>
-      `
-          : ''
-      }
-
-      <div class="field-group">
-        <div class="field-label">完工流转</div>
-        <div class="policy-seg">
-          ${Object.entries(POLICY_META)
-            .map(
-              ([key, meta]) =>
-                `<button type="button" class="policy-opt${seat.handoffPolicy === key ? ' active' : ''}" data-con-policy="${key}">${meta.short}</button>`
-            )
-            .join('')}
-        </div>
-        <div class="handoff-row" style="margin-top:4px;">
-          <select class="select" id="con-next" title="完成后交给哪位员工">
-            <option value="">完成后不自动交接</option>
-            ${otherSeats
-              .map(
-                (o) =>
-                  `<option value="${esc(o.seat.id)}" ${seat.nextSeatId === o.seat.id ? 'selected' : ''}>→ ${esc(o.seat.name)}（${esc(o.seat.title)}）</option>`
-              )
-              .join('')}
-          </select>
-          ${
-            nextSeat
-              ? `<button type="button" class="pill-btn mint" id="con-handoff-now">交给 ${esc(nextSeat.seat.name)} →</button>`
-              : ''
-          }
-        </div>
-      </div>
-
-      <div class="compact-grid-4">
-        <div class="field-group">
-          <div class="scope-readonly">🔒 跟随当前隔离项目：${esc(globalProjName)}</div>
-        </div>
-        <div class="field-group">
-          <div class="field-label">引擎</div>
-          <select class="select" id="con-agent">
-            ${agents
-              .map(
-                (a) =>
-                  `<option value="${esc(a.id)}" ${a.id === activeAgent.id ? 'selected' : ''}>${esc(a.name)}</option>`
-              )
-              .join('')}
-          </select>
-        </div>
-        <div class="field-group">
-          <div class="field-label">模型</div>
-          <select class="select" id="con-model">
-            ${
-              models.length > 0
-                ? models
-                    .map(
-                      (m) =>
-                        `<option value="${esc(m.id)}" ${m.id === activeModel?.id ? 'selected' : ''}>${esc(m.label)}</option>`
-                    )
-                    .join('')
-                : '<option value="">默认</option>'
-            }
-          </select>
-        </div>
-        <div class="field-group">
-          <div class="field-label">思考</div>
-          <select class="select" id="con-effort" ${efforts.length === 0 ? 'disabled' : ''}>
-            ${
-              efforts.length > 0
-                ? efforts
-                    .map(
-                      (e) =>
-                        `<option value="${esc(e.value)}" ${e.value === (seat.effort || activeModel?.defaultEffort) ? 'selected' : ''}>${esc(e.label)}</option>`
-                    )
-                    .join('')
-                : '<option value="">标准</option>'
-            }
-          </select>
-        </div>
-      </div>
-
-      <div class="field-group">
-        <div class="field-label" style="display:flex;justify-content:space-between;align-items:center;">
-          <span>技能 (${installedSkills.length}) · 规则 (${sel.activeRuleCount || 0})</span>
-          <div style="display:flex;gap:5px;">
-            <button type="button" class="pill-btn" style="padding:2px 8px;font-size:11px;" id="con-open-rules">＋ 规则</button>
-            <button type="button" class="pill-btn" style="padding:2px 8px;font-size:11px;" id="con-goto-hr">＋ 技能</button>
-          </div>
-        </div>
-        <div class="skill-chips">
-          ${
-            installedSkills.length === 0
-              ? '<span style="font-size:11.5px;color:var(--muted);">暂无技能</span>'
-              : installedSkills
-                  .map(
-                    (slug) =>
-                      `<span class="skill-chip">${esc(slug)}<button type="button" class="chip-x" data-con-rm-skill="${esc(slug)}">×</button></span>`
-                  )
-                  .join('')
-          }
-        </div>
-      </div>
-    </div>
-  `
-
-  return `<div class="bottom-workspace">${leftCubiclesHtml}${rightConsoleHtml}</div>`
-}
-
-/** Compact routing strip for the 420px Sidebar when viewing an individual employee */
-export function renderSidebarQuickRouting(snap, selected) {
-  if (!selected || selected.seat.locked || selected.seat.roleId === 'hr') return ''
-  const { seat } = selected
-  const otherSeats = snap.liveSeats.filter(
-    (s) => s.seat.id !== seat.id && !s.seat.locked && s.seat.roleId !== 'hr'
-  )
-  const nextSeat = seat.nextSeatId
-    ? snap.liveSeats.find((s) => s.seat.id === seat.nextSeatId) ?? null
-    : null
-
-  return `
-    <div class="sidebar-console">
-      <div class="policy-seg">
-        ${Object.entries(POLICY_META)
-          .map(
-            ([key, meta]) =>
-              `<button type="button" class="policy-opt${seat.handoffPolicy === key ? ' active' : ''}" data-con-policy="${key}">${meta.short}</button>`
-          )
-          .join('')}
-      </div>
-      <div class="handoff-row">
-        <select class="select" id="con-next">
-          <option value="">下一棒：无</option>
-          ${otherSeats
-            .map(
-              (o) =>
-                `<option value="${esc(o.seat.id)}" ${seat.nextSeatId === o.seat.id ? 'selected' : ''}>→ ${esc(o.seat.name)}</option>`
-            )
-            .join('')}
-        </select>
-        ${
-          nextSeat
-            ? '<button type="button" class="pill-btn mint" id="con-handoff-now">交接 →</button>'
-            : ''
-        }
-      </div>
     </div>
   `
 }
@@ -1677,7 +1185,7 @@ export function renderEmptyDeskMenu(snap, menu) {
       class="desk-micro-menu"
       id="desk-micro-menu"
       data-office-ui="1"
-      style="left:${Math.max(12, Math.min(menu.x, 760))}px;top:${Math.max(12, menu.y)}px;"
+      style="left:clamp(6px, ${Number(menu.x)}px, 100% - 170px);top:clamp(6px, ${Number(menu.y)}px, 100% - ${menu.showMoveList ? 310 : 158}px);"
     >
       <div class="desk-micro-title">${esc(dept.name)} · 工位 ${menu.slotIndex + 1}</div>
       <button type="button" class="desk-micro-btn" id="micro-hire">＋ 招人入座</button>
@@ -1904,6 +1412,7 @@ export function renderAnswerModal(snap, seatId, ui) {
               </div>
               <div class="composer-tools-right">
                 <span class="composer-voice-wrap" id="voice-wrap-followup">${renderVoiceControlMarkup(ui.voice, 'followup')}</span>
+                <span class="composer-feedback" role="status"></span>
                 <button type="button" class="composer-send-btn" id="btn-answer-followup" title="发送追问">↑</button>
               </div>
             </div>
@@ -2098,29 +1607,106 @@ export function renderRulesModal(snap, seatId, ui) {
   `
 }
 
+function renderDrawerHeader(active, hasSelection, title) {
+  const tabs = [['team', '团队'], ['cubicles', '隔间']]
+  if (hasSelection) tabs.push(['settings', '配置'])
+  return `<div class="modal-head">
+    <div class="seg-tabs" role="group" aria-label="管理">
+      ${tabs.map(([id, label]) => `<button type="button" class="seg-tab${active === id ? ' active' : ''}"
+        data-drawer-tab="${id}" aria-pressed="${active === id}">${label}</button>`).join('')}
+    </div>
+    <button type="button" class="icon-btn" id="btn-close-drawer" aria-label="关闭管理">×</button>
+  </div>
+  <div class="modal-title drawer-title">${esc(title)}</div>`
+}
+
+export function renderTeamOverview(snap, selected) {
+  const seats = snap.liveSeats
+  const working = seats.filter((s) => s.liveStatus === 'working').length
+  const tasks = seats.reduce((sum, s) => sum + (s.activeSubtaskCount || 0), 0)
+  const names = new Map(seats.map(({ seat }) => [seat.id, seat.name]))
+  const rows = seats.map((ls) => {
+    const { seat, liveStatus } = ls
+    const next = names.get(seat.nextSeatId)
+    const status = liveStatus === 'working'
+      ? `工作中${ls.activeSubtaskCount ? ` · ${ls.activeSubtaskCount} 个子任务` : ''}`
+      : liveStatus === 'replied' ? '已回复 · 点看' : ls.liveBubbleText || '待命'
+    const color = liveStatus === 'working' ? 'var(--sky)' : liveStatus === 'replied' ? 'var(--green)'
+      : liveStatus === 'approval' ? 'var(--amber)' : '#b5a898'
+    return `<div class="team-member">
+      <button type="button" class="team-overview-row" data-select-seat="${esc(seat.id)}" aria-pressed="${seat.id === selected?.seat.id}">
+        <span class="seat-avatar" style="background:${departmentAccent(seat.look?.outfitColor)}">${esc(seat.name.slice(0, 1))}</span>
+        <span class="team-overview-main">
+          <strong>${esc(seat.name)}</strong> ${ls.isOfficialBot ? '<span class="bot-badge">BOT</span>' : ''}
+          ${next ? `<span class="team-route-mini">→ ${esc(next)}</span>` : ''}
+          <small>${esc(ls.department?.name)} · ${esc(seat.title)}</small>
+          <small>${ls.installedSkills?.length || 0} 技能 · ${esc(ls.activeRuleCount || 0)} 规则</small>
+        </span>
+        <span class="team-overview-status"><span class="status-dot" style="background:${color}"></span>${esc(status)}</span>
+      </button>
+      <button type="button" class="icon-btn" data-drawer-config-seat="${esc(seat.id)}" title="配置 ${esc(seat.name)}">⚙</button>
+    </div>`
+  }).join('')
+  return `<div class="team-overview-kpis">
+    <div><strong>${seats.length}</strong><span>在岗员工</span></div>
+    <div><strong>${working}</strong><span>工作中${tasks ? ` · ${esc(tasks)} 子任务` : ''}</span></div>
+    <div><strong>${esc(snap.meetingUnreadCount || 0)}</strong><span>待处理汇报</span></div>
+  </div>
+  <div class="team-overview-list">${rows || '<div class="empty-hint">暂无员工</div>'}</div>`
+}
+
+export function renderTeamDrawer(snap, selected, ui = {}) {
+  const bots = (snap.unassignedBots || []).map((b) =>
+    `<button type="button" class="seat-pill-bot" data-assign-bot="${esc(b.id)}">＋ 拉入官方 Bot：${esc(b.name)}</button>`
+  ).join('')
+  return `<div class="drawer-backdrop" id="drawer-backdrop">
+    <div class="drawer-panel">
+      ${renderDrawerHeader('team', selected, '团队与工作状态')}
+      <div class="drawer-body">
+        ${renderOfficialBotSyncBar(snap, ui, true)}
+        ${bots ? `<div class="skill-chips">${bots}</div>` : ''}
+        <div id="slot-team-overview">${renderTeamOverview(snap, selected)}</div>
+      </div>
+      <div class="drawer-foot">
+        <button type="button" class="pill-btn" id="btn-team-hire">去制度官招人 →</button>
+        <button type="button" class="pill-btn" data-drawer-tab="cubicles">去隔间管理 →</button>
+      </div>
+    </div>
+  </div>`
+}
+
 export function renderSettingsDrawer(snap, selected) {
   if (!selected) return ''
-  const { seat } = selected
+  const { seat, installedSkills = [] } = selected
   const isFixedHr = Boolean(seat.locked || seat.roleId === 'hr')
   const otherSeats = snap.liveSeats.filter(
     (s) => s.seat.id !== seat.id && !s.seat.locked && s.seat.roleId !== 'hr'
   )
   const businessDepts = snap.state.departments.filter((d) => !d.locked)
+  const next = otherSeats.find((s) => s.seat.id === seat.nextSeatId)
+  const bots = snap.unassignedBots ?? []
   return `
     <div class="drawer-backdrop" id="drawer-backdrop">
       <div class="drawer-panel">
-        <div class="modal-head">
-          <div class="modal-title-group">
-            <span class="seat-avatar" style="width:28px;height:28px;background:${esc(seat.look.outfitColor || '#7cb5ec')}">${esc(seat.name.slice(0, 1))}</span>
-            <div>
-              <div class="modal-title">${esc(seat.name)}</div>
-              <div class="modal-sub">${esc(seat.title)}</div>
-            </div>
-          </div>
-          <button type="button" class="icon-btn" id="btn-close-drawer">×</button>
-        </div>
-
+        ${renderDrawerHeader('settings', true, '员工配置与外观')}
         <div class="drawer-body">
+          <div class="drawer-identity">
+            <span class="seat-avatar" style="background:${departmentAccent(seat.look?.outfitColor)}">${esc(seat.name.slice(0, 1))}</span>
+            <strong>${esc(seat.name)}</strong><span class="modal-sub">${esc(seat.title)}</span>
+            ${selected.isOfficialBot
+              ? `<span class="bot-badge" title="${esc(seat.botName || seat.name)}">✓ 官方 Bot</span>`
+              : '<span class="bot-badge pending">待转 Bot</span>'}
+            ${selected.scopedSessionShortId ? `<span class="session-tag" title="本项目独立会话：${esc(selected.scopedSessionId)}">#${esc(selected.scopedSessionShortId)}</span>` : ''}
+          </div>
+          ${selected.isOfficialBot ? '' : `
+            <div class="handoff-row">
+              <button type="button" class="pill-btn mint" id="drw-propose-bot">✦ 转为左侧官方 Bot</button>
+              <select class="select" id="drw-bind-bot" ${bots.length ? '' : 'disabled'}>
+                <option value="">绑定已有官方 Bot…</option>
+                ${bots.map((bot) => `<option value="${esc(bot.id)}">${esc(bot.name)}</option>`).join('')}
+              </select>
+            </div>`}
+          <div class="scope-readonly">🔒 跟随当前隔离项目：${esc(snap.activeScope.workspaceName)}</div>
           ${
             isFixedHr
               ? ''
@@ -2144,7 +1730,6 @@ export function renderSettingsDrawer(snap, selected) {
             isFixedHr
               ? ''
               : `
-          <div class="field-row">
             <div class="field-group">
               <div class="field-label">隔间</div>
               <select class="select" id="drw-dept">
@@ -2158,13 +1743,9 @@ export function renderSettingsDrawer(snap, selected) {
                   .join('')}
               </select>
             </div>
-            <div class="field-group">
-              <div class="scope-readonly">🔒 跟随当前隔离项目：${esc(snap.activeScope.workspaceName)}</div>
-            </div>
-          </div>
 
           <div class="field-group">
-            <div class="field-label">去向</div>
+            <div class="field-label">完工流转</div>
             <div class="policy-seg">
               ${Object.entries(POLICY_META)
                 .map(
@@ -2177,18 +1758,37 @@ export function renderSettingsDrawer(snap, selected) {
 
           <div class="field-group">
             <div class="field-label">下一棒</div>
-            <select class="select" id="drw-next">
-              <option value="">无</option>
-              ${otherSeats
-                .map(
-                  (o) =>
-                    `<option value="${esc(o.seat.id)}" ${seat.nextSeatId === o.seat.id ? 'selected' : ''}>${esc(o.seat.name)} · ${esc(o.seat.title)}</option>`
-                )
-                .join('')}
-            </select>
+            <div class="handoff-row">
+              <select class="select" id="drw-next">
+                <option value="">无</option>
+                ${otherSeats
+                  .map(
+                    (o) =>
+                      `<option value="${esc(o.seat.id)}" ${seat.nextSeatId === o.seat.id ? 'selected' : ''}>${esc(o.seat.name)} · ${esc(o.seat.title)}</option>`
+                  )
+                  .join('')}
+              </select>
+              ${next ? `<button type="button" class="pill-btn mint" id="drw-handoff-now">交给 ${esc(next.seat.name)} →</button>` : ''}
+            </div>
           </div>
+
+          <label class="field-group">
+            <span class="field-label">岗位职责</span>
+            <textarea class="textarea" id="drw-purpose" placeholder="岗位职责说明…">${esc(seat.soulPurpose)}</textarea>
+          </label>
           `
           }
+
+          <div class="field-group">
+            <div class="drawer-skills">
+              <span class="field-label">技能 (${installedSkills.length}) · 规则 (${esc(selected.activeRuleCount || 0)})</span>
+              <button type="button" class="pill-btn" id="drw-add-skill">＋ 技能</button>
+              <button type="button" class="pill-btn" id="drw-open-rules">＋ 规则</button>
+            </div>
+            <div class="skill-chips">
+              ${installedSkills.map((slug) => `<span class="skill-chip">${esc(slug)}<button type="button" class="chip-x" title="卸载技能" data-drw-rm-skill="${esc(slug)}">×</button></span>`).join('') || '<span class="modal-sub">暂无技能</span>'}
+            </div>
+          </div>
 
           <div class="field-row">
             <div class="field-group">
@@ -2221,8 +1821,9 @@ export function renderSettingsDrawer(snap, selected) {
         </div>
 
         <div class="drawer-foot">
+          <button type="button" class="pill-btn" id="drw-open-memory">🧠 记忆</button>
           <button type="button" class="pill-btn" id="drw-open-chat">↗ 原对话</button>
-          ${isFixedHr ? '<span class="gh-badge">固定独立岗位</span>' : '<button type="button" class="pill-btn danger" id="drw-remove-seat">移出工位</button>'}
+          ${isFixedHr ? '<button type="button" class="pill-btn" id="drw-goto-hr">去淘 GitHub 技能 →</button><span class="gh-badge">固定独立岗位</span>' : '<button type="button" class="pill-btn danger" id="drw-remove-seat">移出工位</button>'}
         </div>
       </div>
     </div>
@@ -2233,12 +1834,8 @@ export function renderCubiclesDrawer(snap, ui) {
   const depts = [...snap.state.departments].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
   return `
     <div class="drawer-backdrop" id="drawer-backdrop">
-      <div class="drawer-panel" style="width:390px;">
-        <div class="modal-head">
-          <div class="modal-title">隔间与活工位</div>
-          <button type="button" class="icon-btn" id="btn-close-drawer">×</button>
-        </div>
-
+      <div class="drawer-panel">
+        ${renderDrawerHeader('cubicles', ui.selectedSeatId, '隔间与活工位')}
         <div class="drawer-body">
           <div style="display:flex;gap:6px;">
             <input
@@ -2294,11 +1891,13 @@ export function renderCubiclesDrawer(snap, ui) {
                       occ
                         ? `
                       <div
-                        class="desk-chip"
+                        class="desk-chip${ui.selectedSeatId === occ.seat.id ? ' selected' : ''}"
                         ${occ.seat.locked ? '' : `draggable="true" data-drag-seat="${esc(occ.seat.id)}" data-drop-dept="${esc(dept.id)}" data-drop-slot="${slotIndex}"`}
                       >
-                        <span class="status-dot" style="background:${esc(occ.seat.look.outfitColor || '#7cb5ec')}"></span>
-                        <span>${esc(occ.seat.name)}</span>
+                        <button type="button" data-select-seat="${esc(occ.seat.id)}">
+                          <span class="status-dot" style="background:${departmentAccent(occ.seat.look?.outfitColor)}"></span>
+                          ${esc(occ.seat.name)}
+                        </button>
                         ${
                           occ.seat.locked
                             ? ''

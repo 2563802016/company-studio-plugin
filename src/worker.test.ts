@@ -777,7 +777,7 @@ describe('AI Company Studio worker', () => {
 })
 
 describe('V5 项目隔离红线', () => {
-  async function fixture(kind: 'orca-bot' | 'studio-agent' = 'orca-bot', history = false, missingFolder = false) {
+  async function fixture(kind: 'orca-bot' | 'studio-agent' = 'orca-bot', history = false, missingFolder = false, idleBots = 0) {
     const root = await mkdtemp(path.join(os.tmpdir(), 'studio-isolation-'))
     const a = path.join(root, 'project-a')
     const b = path.join(root, 'project-b')
@@ -799,14 +799,19 @@ describe('V5 项目隔离红线', () => {
     }
     const legacy = {
       version: 1, activeProjectId: 'projA', companyName: '测试公司', updatedAt: 1,
-      departments: [{ id: 'dept', name: '研发', order: 1, capacity: 2 }],
+      departments: [{ id: 'dept', name: '研发', order: 1, capacity: 2 + idleBots }],
       seats: [
         { ...seat, bindingKind: kind,
           ...(kind === 'orca-bot' ? { botId: 'bot-id', botName: '员工', workspacePath: home,
             workspaceId: missingFolder ? 'wrong' : 'folder:bot', activeSessionId: 'orca_session_id:shared-home' } : {}),
           ...(history ? { lastReplyText: '原始汇报', lastReplyAt: 42, hasUnreadReply: true } : {}) },
         { ...seat, bindingKind: 'studio-agent', id: 'qa', name: '质检', seatIndex: 1,
-          handoffPolicy: 'report_to_boss', nextSeatId: null, activeSessionId: history ? 'orca_session_id:old-qa' : null }
+          handoffPolicy: 'report_to_boss', nextSeatId: null, activeSessionId: history ? 'orca_session_id:old-qa' : null },
+        ...Array.from({ length: idleBots }, (_, i) => ({
+          ...seat, id: 'idle-' + i, seatIndex: 2 + i, name: '空闲' + i, bindingKind: 'orca-bot',
+          botName: '空闲' + i, botId: 'idle-bot-' + i, workspaceId: 'folder:idle-' + i,
+          workspacePath: path.join(root, 'idle-' + i)
+        }))
       ],
       runs: history ? [{ id: 'old-run', status: 'completed', steps: [] }] : [],
       meetingFeed: history ? ['原始汇报', 'NO_REPLY'].map((content) => ({
@@ -827,10 +832,14 @@ describe('V5 项目隔离红线', () => {
     const launches: { worktreeSelector: string; prompt: string; id: string }[] = []
     const sent: string[] = []
     const opened: string[] = []
+    const messages: { id: string; prompt: string; now?: boolean }[] = []
+    const stops: string[] = []
+    const failedStops = new Set<string>()
     const children: OrchestrationWorkerRow[] = []
     const items: BotWorkItemSummary[] = []
     const reads: string[] = []
     const botQueries: string[] = []
+    const calls = { worktrees: 0, bots: 0, catalog: 0, sessions: 0, workers: 0 }
     function child(dispatchId: string, overrides: Partial<OrchestrationWorkerRow> = {},
       bot: Partial<BotWorkItemSummary> | null = {}) {
       const w: OrchestrationWorkerRow = {
@@ -854,7 +863,18 @@ describe('V5 项目隔离红线', () => {
       deactivate: workerMod.deactivate,
       default: async (orca) => {
         const studio = await workerMod.activateStudio(orca, {
-          fetchOrchestrationWorkers: async () => children.map((w) => ({ ...w })),
+          stopOrchestrationWorker: async (dispatchId) => {
+            stops.push(dispatchId)
+            if (failedStops.has(dispatchId)) throw new Error('子任务停止失败')
+            const child = children.find((w) => w.dispatchId === dispatchId && w.active)
+            if (!child) return { ok: false, detail: '未找到' }
+            child.active = false
+            return { ok: true, detail: '已停止' }
+          },
+          fetchOrchestrationWorkers: async () => {
+            calls.workers++
+            return children.map((w) => ({ ...w }))
+          },
           fetchBotWorkList: async (name) => {
             botQueries.push(name)
             return items.map((i) => ({ ...i }))
@@ -870,15 +890,30 @@ describe('V5 项目隔离红线', () => {
             rows.push({ orcaSessionId: id, agent: 'codex', state: 'working', title: '员工', updatedAt: Date.now() })
             return { delivered: true, detail: 'ok', sessionId: id }
           },
-          sendToExistingSession: async (id) => {
+          sendToExistingSession: async (id, prompt, opts) => {
             sent.push(id)
-            return { delivered: true, detail: 'ok' }
+            messages.push({ id, prompt, now: opts?.now })
+            return { delivered: true, detail: 'ok', steered: opts?.now === true }
           },
-          fetchWorktreePs: async () => [{
-            displayName: '另一个官方 Bot', path: path.join(root, 'other-home'),
-            worktreeId: 'folder:external', addressWorktree: 'folder:external', botHome: true
-          }],
-          fetchRunningAgentSessions: async () => rows.map((row) => ({ ...row })),
+          fetchWorktreePs: async () => {
+            calls.worktrees++
+            return [{
+              displayName: '另一个官方 Bot', path: path.join(root, 'other-home'),
+              worktreeId: 'folder:external', addressWorktree: 'folder:external', botHome: true
+            }]
+          },
+          fetchOfficialBots: async () => {
+            calls.bots++
+            return { bots: [], warning: null }
+          },
+          fetchAgentCatalog: async () => {
+            calls.catalog++
+            return { catalog: [], warning: null }
+          },
+          fetchRunningAgentSessions: async () => {
+            calls.sessions++
+            return rows.map((row) => ({ ...row }))
+          },
           openOfficialBotChat: async (_, id) => {
             opened.push(String(id))
             return { opened: true, message: 'ok' }
@@ -907,9 +942,257 @@ describe('V5 项目隔离红线', () => {
       await rm(root, { recursive: true, force: true })
     }
     return { a, b, A, B, home, root, worker, host, snap, dispatch, finish, launches, sent, opened,
-      child, children, items, reads, botQueries, rows,
+      child, children, items, reads, botQueries, calls, rows, messages, stops, failedStops,
       start, stored, close, poll: () => poll(), force: (id: string) => { forcedId = id } }
   }
+
+  test('V5.3.1 前后端点名一致，支持中文直连、分隔符、最长姓名且排除邮箱和英文长词', async () => {
+    const views = await import(new URL('../ui/office-views.js', import.meta.url).href)
+    const seats = ['程序', '程序员', 'Dev', 'UI设计师', 'example', '安人事'].map((name, i) =>
+      ({ id: name, name, roleId: i === 5 ? 'hr' : 'custom', locked: i === 5 }))
+    const check = (text: string, seatIds: string[], hasAll = false) => {
+      const expected = { hasAll, seatIds }
+      assert.deepEqual(workerMod.extractMeetingMentionTargets(text, seats), expected)
+      assert.deepEqual(views.extractMentionedSeatIds(text, seats.map((seat) => ({ seat }))), expected)
+    }
+    for (const sep of '：:、；;()（）[]【】，。！？,!?') {
+      check(`@程序员${sep}帮我查一下`, ['程序员'])
+      check(`通知${sep}@程序员那我问你`, ['程序员'])
+    }
+    check('@程序员那我问你，@ui设计师 改一下；@DEV查下 @程序员', ['程序员', 'UI设计师', 'Dev'])
+    check('user@example.com user@all.com @devfoo @dev_1 @alliance 前文@程序员', [])
+    check('@安人事请看一下', ['安人事'])
+    for (const text of ['@全员请同步', '【@ALL】', '@all请同步']) {
+      check(text, seats.slice(0, -1).map((s) => s.id), true)
+    }
+  })
+
+  test('V5.3.1 会议与停靠栏立即返回老板消息和工作态，后台仅查询派活的一个 Bot', async () => {
+    const f = await fixture('orca-bot', false, false, 7)
+    try {
+      const baseline = { ...f.calls }
+      const meeting = await f.worker.request('studio.meetingSend', { scopeKey: f.A, prompt: '@员工：看一下' })
+      assert.deepEqual(meeting.deliveredSeatIds, ['dev'])
+      assert.equal(meeting.snapshot.state.seats.filter((s) => s.bindingKind === 'orca-bot').length, 8)
+      assert.equal(meeting.snapshot.state.meetingFeed?.at(-1)?.content, '@员工：看一下')
+      assert.equal(meeting.snapshot.liveSeats.find((s) => s.seat.id === 'dev')?.liveStatus, 'working')
+      assert.deepEqual(f.calls, baseline)
+      const dock = await f.dispatch(f.A)
+      assert.ok(dock.outcome.delivered)
+      assert.equal(dock.snapshot.state.meetingFeed?.at(-1)?.kind, 'boss')
+      assert.equal(dock.snapshot.state.meetingFeed?.at(-1)?.content, '@员工 甲的需求')
+      assert.equal(dock.snapshot.liveSeats.find((s) => s.seat.id === 'dev')?.liveStatus, 'working')
+      assert.deepEqual(f.calls, baseline)
+      assert.deepEqual(f.botQueries, [])
+      await f.poll()
+      assert.deepEqual(f.botQueries, ['员工'])
+      assert.deepEqual(f.calls, { ...baseline, sessions: baseline.sessions + 1, workers: baseline.workers + 1 })
+    } finally { await f.close() }
+  })
+
+  test('V5.3.1 缺少目标的会议指令不会误发、写入会议记录或触发刷新', async () => {
+    const f = await fixture()
+    try {
+      const before = await f.snap(f.A)
+      const baseline = { ...f.calls }
+      for (const prompt of ['请同步', 'user@all.com user@员工.cn', '@不存在']) {
+        const res = await f.worker.request('studio.meetingSend', { scopeKey: f.A, prompt })
+        assert.equal(res.delivered, false)
+        assert.match(res.detail, /请先点选上方 @员工/)
+        assert.deepEqual(res.snapshot.state.meetingFeed, before.state.meetingFeed)
+      }
+      assert.deepEqual(f.calls, baseline)
+      assert.equal(f.launches.length + f.sent.length, 0)
+      assert.deepEqual((await f.snap(f.A)).state.meetingFeed, before.state.meetingFeed)
+    } finally { await f.close() }
+  })
+
+  test('V5.3.1 会议派发失败返回具体原因，部分成功时标明未送达员工', async () => {
+    const f = await fixture('orca-bot', false, true)
+    try {
+      const failed = await f.worker.request('studio.meetingSend', { scopeKey: f.A, prompt: '@员工帮忙看下' })
+      assert.equal(failed.delivered, false)
+      assert.deepEqual(failed.failedSeatIds, ['dev'])
+      assert.match(failed.detail, /员工.*拒绝回退/)
+      const partial = await f.worker.request('studio.meetingSend', { scopeKey: f.A, prompt: '@全员请同步' })
+      assert.deepEqual(partial.deliveredSeatIds, ['qa'])
+      assert.deepEqual(partial.failedSeatIds, ['dev'])
+      assert.match(partial.detail, /质检.*派发失败.*员工/)
+      assert.equal(f.launches.length, 1)
+    } finally { await f.close() }
+  })
+
+  test('V5.3.1 委派安人事、会议转交和交接均不等待 CLI 刷新', async () => {
+    const f = await fixture()
+    try {
+      const scopeKey = f.A
+      const baseline = { ...f.calls }
+      const hr = await f.worker.request('studio.delegateToSteward', { scopeKey, instruction: '同步安排', mode: 'general' })
+      assert.ok(hr.outcome.delivered)
+      const forward = await f.worker.request('studio.meetingForward', {
+        scopeKey, fromSeatId: 'qa', toSeatId: 'dev', summary: '检查结果'
+      })
+      assert.ok(forward.outcome.delivered)
+      const handoff = await f.worker.request('studio.handoffOutput', { scopeKey, fromSeatId: 'dev', summary: '请接手' })
+      assert.ok(handoff.outcome.delivered)
+      assert.deepEqual(f.calls, baseline)
+      assert.deepEqual(f.botQueries, [])
+    } finally { await f.close() }
+  })
+
+  test('V5.3.1 目录缓存 60 秒，手动刷新强制更新，每位 Bot 派活窗口独立到期', async () => {
+    const f = await fixture('orca-bot', false, false, 1)
+    const originalNow = Date.now
+    try {
+      let now = originalNow()
+      Date.now = () => now
+      await f.dispatch(f.A)
+      now += 30000
+      await f.worker.request('studio.dispatchTask', { scopeKey: f.A, seatId: 'idle-0', prompt: '另一项' })
+      await f.poll()
+      assert.deepEqual(f.botQueries, ['员工', '空闲0'])
+      assert.equal(f.calls.catalog, 1)
+      now += 31000
+      await f.poll()
+      assert.equal(f.calls.catalog, 2)
+      now += 30000
+      f.botQueries.length = 0
+      await f.poll()
+      assert.deepEqual(f.botQueries, ['空闲0'])
+      assert.equal(f.calls.catalog, 2)
+      await f.worker.request('studio.snapshot', { scopeKey: f.A, refreshCli: true })
+      assert.equal(f.calls.catalog, 3)
+      assert.equal(f.calls.worktrees, 3)
+      assert.equal(f.calls.bots, 3)
+    } finally {
+      Date.now = originalNow
+      await f.close()
+    }
+  })
+
+  test('V5.3 预览清理 Markdown，保留原始完整交付与字符边界', async () => {
+    const f = await fixture()
+    try {
+      const parent = (await f.dispatch(f.A)).outcome.sessionId!
+      const reply = ['## 结果', '### **完成** __检查__', '> - `code` [说明](https://example.com)',
+        '| a | b |', '|:---|---:|', '| *内容* | ~~旧~~ |', '---', '***', '___',
+        '```js', 'const x = 1', '```', '```ts', 'x'.repeat(120), '```'].join('\n')
+      f.finish(parent, reply)
+      await f.poll()
+      const dev = (await f.snap(f.A)).liveSeats.find((s) => s.seat.id === 'dev')!
+      assert.equal(dev.lastOutputFull, reply)
+      assert.equal(dev.lastOutputPreview, '结果 完成 检查 code 说明 a b 内容 旧 const x = 1 [代码片段]')
+      assert.equal(workerMod.stripMarkdownForPreview('🌱🌱🌱🌱', 3), '🌱🌱…')
+    } finally { await f.close() }
+  })
+
+  test('V5.3 官方 Bot 与独立员工只向忙碌的项目专属会话实时插话', async () => {
+    for (const kind of ['orca-bot', 'studio-agent'] as const) {
+      const f = await fixture(kind)
+      try {
+        const parent = (await f.dispatch(f.A)).outcome.sessionId!
+        f.child('ctx_live', { coordinatedFrom: parent }, kind === 'orca-bot' ? {} : null)
+        f.child('ctx_foreign', { worktreeId: 'repo::' + f.b })
+        await f.poll()
+        const steering = await f.dispatch(f.A)
+        assert.equal(steering.outcome.steered, true)
+        assert.ok(steering.outcome.detail.includes('实时插话'))
+        assert.equal(f.messages[0].id, parent)
+        assert.equal(f.messages[0].now, true)
+        assert.ok(f.messages[0].prompt.includes('ctx_live'))
+        assert.ok(f.messages[0].prompt.includes('worker-stop --environment local --dispatch'))
+        assert.ok(!f.messages[0].prompt.includes('ctx_foreign'))
+        f.children[0].active = false
+        f.finish(parent, '已完成纠偏')
+        await f.poll()
+        await f.dispatch(f.A)
+        assert.ok(!f.messages[1].now)
+        assert.ok(!f.messages[1].prompt.includes('ctx_live'))
+      } finally { await f.close() }
+    }
+  })
+
+  test('V5.3 终止项目甲的所有子任务和父会话，禁用交接且不影响乙', async () => {
+    const f = await fixture()
+    try {
+      const a = (await f.dispatch(f.A, true)).outcome.sessionId!
+      const b = (await f.dispatch(f.B, true)).outcome.sessionId!
+      f.child('a1', { coordinatedFrom: a })
+      f.child('a2', { coordinatedFrom: a })
+      f.child('b1', { coordinatedFrom: b, worktreeId: 'repo::' + f.b, runId: 'other' },
+        { workspace: '项目乙', source: { source: 'chat', title: '[项目乙] 派活' } })
+      await f.poll()
+      const denied = await f.worker.request('studio.stopSubtask', { scopeKey: f.B, dispatchId: 'a1', seatId: 'dev' })
+      assert.equal(denied.ok, false)
+      assert.ok(denied.message.includes('隔离'))
+      assert.deepEqual(f.stops, [])
+      const result = await f.worker.request('studio.stopEmployeeWork', { scopeKey: f.A, seatId: 'dev' })
+      assert.equal(result.ok, true)
+      assert.equal(result.stoppedSubtasks, 2)
+      assert.equal(result.steeredParent, true)
+      assert.deepEqual(f.stops, ['a1', 'a2'])
+      assert.deepEqual(f.sent, [a])
+      assert.equal(f.messages[0].now, true)
+      assert.ok(f.messages[0].prompt.includes('[项目甲] 【老板紧急终止指令】'))
+      assert.ok(f.messages[0].prompt.includes('强停 2 个子任务'))
+      assert.equal(f.stored().scopes![f.A].seatRuntime.dev.pendingAutoHandoffOverride, false)
+      assert.equal(f.stored().scopes![f.B].seatRuntime.dev.pendingAutoHandoffOverride, true)
+      assert.ok(result.snapshot.state.meetingFeed?.some((m) => m.kind === 'system' && m.content.includes('老板已终止')))
+      assert.equal(result.snapshot.liveSeats.find((s) => s.seat.id === 'dev')?.activeSubtaskCount, 0)
+      const other = await f.snap(f.B)
+      assert.equal(other.liveSeats.find((s) => s.seat.id === 'dev')?.activeSubtaskCount, 1)
+      assert.ok(!other.state.meetingFeed?.some((m) => m.content.includes('终止')))
+      f.finish(a, '已终止\n[[HANDOFF:质检|不要交接]]')
+      await f.poll()
+      // A queued stop can produce two replies, the old turn and a later acknowledgement.
+      f.finish(a, '确认已停止')
+      await f.poll()
+      assert.equal(f.launches.length, 2)
+      assert.deepEqual(f.sent, [a])
+      await f.dispatch(f.A, true)
+      f.finish(a, '新任务已完成')
+      await f.poll()
+      assert.equal(f.launches.length, 3)
+    } finally { await f.close() }
+  })
+
+  test('V5.3 子任务停止异常后继续停止其余任务并准确报告失败数', async () => {
+    const f = await fixture()
+    try {
+      const parent = (await f.dispatch(f.A, true)).outcome.sessionId!
+      f.child('first')
+      f.child('second')
+      f.failedStops.add('first')
+      const result = await f.worker.request('studio.stopEmployeeWork', { scopeKey: f.A, seatId: 'dev' })
+      assert.equal(result.ok, false)
+      assert.equal(result.stoppedSubtasks, 1)
+      assert.ok(result.message.includes('1 个子任务停止失败'))
+      assert.deepEqual(f.stops, ['first', 'second'])
+      assert.deepEqual(f.sent, [parent])
+      assert.equal(f.stored().scopes![f.A].seatRuntime.dev.pendingAutoHandoffOverride, false)
+    } finally { await f.close() }
+  })
+
+  test('V5.3 单独停止需要匹配活跃子任务和员工，不能使用历史记录', async () => {
+    const f = await fixture()
+    try {
+      await f.dispatch(f.A)
+      f.child('only')
+      f.child('other')
+      await f.poll()
+      const stop = (seatId?: string) => f.worker.request('studio.stopSubtask', {
+        scopeKey: f.A, dispatchId: 'only', seatId
+      })
+      assert.equal((await stop('qa')).ok, false)
+      const result = await stop('dev')
+      assert.equal(result.stopped, true)
+      assert.ok(result.snapshot.state.meetingFeed?.some((m) => m.kind === 'system' && m.content.includes('检查 only')))
+      assert.equal((await stop()).stopped, false)
+      assert.deepEqual(f.stops, ['only'])
+      assert.equal(f.children[1].active, true)
+      assert.deepEqual(f.sent, [])
+    } finally { await f.close() }
+  })
 
   test('V5.2 并行子任务保持工作中，拒绝共享 Home、其他项目路径和来源', async () => {
     const f = await fixture()
@@ -1532,5 +1815,156 @@ describe('V5 项目隔离红线', () => {
       assert.equal(afterReadAll.liveSeats.find((s) => s.seat.id === 'qa')?.liveBubbleText, '待命')
       assert.equal(afterReadAll.activeHandoffs?.length ?? 0, 0)
     } finally { await f.close() }
+  })
+})
+
+describe('V6 聚焦办公室与管理抽屉', () => {
+  const loadViews = () => import(new URL('../ui/office-views.js', import.meta.url).href)
+  const payload = `"><img src=x onerror=alert(1)>&'`
+  const escaped = '&quot;&gt;&lt;img src=x onerror=alert(1)&gt;&amp;&#39;'
+  const department = { id: 'eng', name: '研发' + payload, capacity: 3, accent: payload }
+  const dev = {
+    seat: {
+      id: 'dev', name: '开发' + payload, title: '开发工程师', departmentId: 'eng', seatIndex: 0,
+      nextSeatId: 'qa', handoffPolicy: 'auto_handoff', soulPurpose: '</textarea>' + payload,
+      look: { outfitColor: payload }, agent: 'codex'
+    },
+    department, installedSkills: ['skill' + payload], activeRuleCount: 2,
+    scopedSessionShortId: 'abc123', scopedSessionId: 'session' + payload,
+    liveStatus: 'working', liveBubbleText: '工作中', activeSubtaskCount: 1,
+    activeSubtasks: [{ title: '测试' + payload, dispatchId: 'child' + payload, state: 'working' }],
+    lastOutputFull: '**上一轮结果**'
+  }
+  const qa = {
+    ...dev, seat: { ...dev.seat, id: 'qa', name: '质检', seatIndex: 1, nextSeatId: null },
+    isOfficialBot: true, liveStatus: 'replied', activeSubtaskCount: 0, activeSubtasks: []
+  }
+  const snap = {
+    state: { departments: [department], seats: [dev.seat, qa.seat], meetingFeed: [] },
+    agentCatalog: [], activeScope: { workspaceName: '隔离项目' + payload }, liveSeats: [dev, qa],
+    officialBots: [{ id: 'qa' }], unassignedBots: [{ id: 'bot' + payload, name: '未入座' + payload }],
+    meetingUnreadCount: 1
+  }
+  function inOrder(html: string, ...markers: string[]) {
+    let previous = -1
+    for (const marker of markers) {
+      const index = html.indexOf(marker)
+      assert.ok(index > previous, `缺失或顺序错误：${marker}`)
+      previous = index
+    }
+  }
+
+  test('会议室和单人派活在两种宽度均保持结果、运行条、输入框顺序', async () => {
+    const views = await loadViews()
+    for (const compact of [false, true]) {
+      const meeting = views.renderMeetingDock(snap, { meetingQuote: { authorName: '老板', content: '引用' } }, compact)
+      inOrder(meeting, 'meeting-room-head', 'meeting-filters', 'slot-meeting-feed', 'slot-meeting-working',
+        'data-stop-subtask=', 'meeting-mention-bar', 'meeting-quote-banner', 'id="meeting-input"', 'id="btn-meeting-send"')
+      const employee = views.renderCommandDock(snap, dev, {}, compact)
+      inOrder(employee, 'slot-employee-result', 'employee-result-body', 'slot-dock-alerts', 'data-stop-seat=',
+        'dock-task-input', 'btn-open-settings', 'btn-send-task')
+      for (const html of [meeting, employee]) {
+        inOrder(html, 'data-meeting-home', 'data-select-seat="dev"', 'data-select-seat="qa"')
+        assert.ok(!/btn-empty-hire|data-assign-bot|bottom-workspace|sidebar-console|bot-sync-bar|<img /.test(html))
+      }
+    }
+    const idle = { ...qa, liveStatus: 'idle' }
+    const collapsed = views.renderDockLiveFeedback({ ...snap, liveSeats: [idle] }, idle, false, true)
+    assert.match(collapsed, /id="employee-result-body"[^>]* hidden>/)
+    assert.ok(collapsed.includes('<div id="slot-dock-alerts"></div>'))
+  })
+
+  test('团队页签支持实时状态、快捷配置、官方 Bot 入座与去制度官招人', async () => {
+    const views = await loadViews()
+    const team = views.renderTeamDrawer(snap, null)
+    inOrder(team, 'data-drawer-tab="team"', 'data-drawer-tab="cubicles"', '团队与工作状态',
+      'data-assign-bot=', '在岗员工', '待处理汇报', 'data-select-seat="dev"', 'data-drawer-config-seat="dev"',
+      '去制度官招人', '去隔间管理')
+    assert.ok(!/data-drawer-tab="settings"/.test(team))
+    for (const text of ['工作中 · 1 个子任务', '已回复 · 点看', '→ 质检', '1 技能 · 2 规则', 'btn-propose-all-bots', 'btn-sync-official-bots']) {
+      assert.ok(team.includes(text), text)
+    }
+    assert.match(views.renderTeamDrawer(snap, dev), /data-drawer-tab="settings"/)
+  })
+
+  test('隔间保留选人、高亮、拖放、调容、移除和空位管理', async () => {
+    const views = await loadViews()
+    const html = views.renderCubiclesDrawer(snap, { selectedSeatId: 'dev' })
+    for (const marker of ['btn-add-dept', 'data-dept-rename', 'data-dept-cap-delta', 'data-dept-delete',
+      'desk-chip selected', 'data-select-seat="dev"', 'data-drag-seat="dev"', 'data-drop-slot="2"',
+      'data-vacate-seat', 'data-hire-slot-dept', 'data-del-slot-dept', 'data-drawer-tab="settings"']) {
+      assert.ok(html.includes(marker), marker)
+    }
+  })
+
+  test('配置保留原控制台操作及固定人事保护', async () => {
+    const views = await loadViews()
+    const html = views.renderSettingsDrawer(snap, dev)
+    for (const id of ['propose-bot', 'bind-bot', 'name', 'title', 'agent', 'model', 'effort', 'dept', 'next',
+      'handoff-now', 'purpose', 'add-skill', 'open-rules', 'hair', 'acc', 'open-memory', 'open-chat', 'remove-seat']) {
+      assert.ok(html.includes(`id="drw-${id}"`), id)
+    }
+    for (const marker of ['#abc123', '跟随当前隔离项目', '交给 质检', 'data-drw-color', 'data-drw-rm-skill']) {
+      assert.ok(html.includes(marker), marker)
+    }
+    assert.equal(html.match(/data-drw-policy=/g)?.length, 3)
+    const hr = { ...qa, seat: { ...qa.seat, locked: true, roleId: 'hr' } }
+    const fixed = views.renderSettingsDrawer(snap, hr)
+    assert.ok(!/drw-(name|title|dept|remove-seat|propose-bot|bind-bot|next)/.test(fixed))
+    assert.match(fixed, /✓ 官方 Bot/)
+    assert.match(fixed, /去淘 GitHub 技能/)
+    assert.match(fixed, /固定独立岗位/)
+    assert.match(views.renderCommandDock(snap, hr, {}, true), /btn-open-settings/)
+  })
+
+  test('三个管理页签转义不可信的正文、属性、技能及岗位职责', async () => {
+    const views = await loadViews()
+    const unsafe = { ...dev, seat: { ...dev.seat, id: 'id' + payload } }
+    const data = { ...snap, liveSeats: [unsafe, qa] }
+    const settings = views.renderSettingsDrawer(data, unsafe)
+    assert.ok(settings.includes('&lt;/textarea&gt;' + escaped))
+    assert.ok(settings.includes('data-drw-rm-skill="skill' + escaped + '"'))
+    for (const html of [views.renderTeamDrawer(data, unsafe), views.renderCubiclesDrawer(data, {}), settings]) {
+      assert.ok(html.includes(escaped))
+      assert.ok(!html.includes(payload))
+      assert.ok(!/<img |background:&quot;/.test(html))
+    }
+  })
+
+  test('聚焦布局只有管理入口，工作条变化时立即对齐已贴底的会议流', async () => {
+    const app = await readFile(new URL('../ui/office-app.js', import.meta.url), 'utf8')
+    const css = await readFile(new URL('../ui/styles.css', import.meta.url), 'utf8')
+    assert.ok(app.includes('id="btn-open-manage"'))
+    assert.ok(app.includes('id="btn-stage-expand"'))
+    assert.ok(!/btn-empty-hire|btn-open-team|btn-open-cubicles|btn-top-settings|renderBottomWorkspace|renderSidebarQuickRouting/.test(app))
+    assert.match(app, /meetingWorking\.innerHTML\s*=[^\n]+\n\s*if \(ui\.meetingPinnedBottom\) scrollMeetingFeedToBottom\(false\)/)
+    assert.match(css, /\.studio-shell\.office-locked\s*\{[^}]*height: 100vh;[^}]*overflow: hidden;/)
+    assert.match(css, /\.meeting-working-strip\s*\{[^}]*max-height: 132px;[^}]*overflow-y: auto;/)
+    assert.ok(!/\.meeting-working-strip\s*\{[^}]*position: absolute|\.bottom-workspace/.test(css))
+  })
+
+  test('弹性舞台保留三列隔间，缩放按钮和滚轮共用上下限，控件不触发拖拽', async () => {
+    const { IsometricOfficeController } = await import(new URL('../ui/office-scene.js', import.meta.url).href)
+    const camera = Object.create(IsometricOfficeController.prototype)
+    camera.camState = { targetZoom: 1, targetTheta: 0.24 }
+    camera.zoom(0.16)
+    assert.equal(camera.camState.targetZoom, 1.16)
+    camera.zoom(100)
+    assert.equal(camera.camState.targetZoom, 2.2)
+    camera.zoom(-100)
+    assert.equal(camera.camState.targetZoom, 0.55)
+    assert.equal(camera.camState.targetTheta, 0.24)
+    const scene = await readFile(new URL('../ui/office-scene.js', import.meta.url), 'utf8')
+    const app = await readFile(new URL('../ui/office-app.js', import.meta.url), 'utf8')
+    const css = await readFile(new URL('../ui/styles.css', import.meta.url), 'utf8')
+    assert.ok(scene.includes("closest('[data-office-ui], button, input, select')"))
+    assert.ok(scene.includes('this.zoom(-e.deltaY'))
+    assert.match(scene, /const cols = ordered\.length <= 2 .+ : 3/)
+    for (const cls of ['stage-top-left', 'stage-top-right', 'orbit-controls']) {
+      assert.match(app, new RegExp('class="' + cls + '"[^>]*data-office-ui="1"'))
+    }
+    assert.match(css, /#slot-office-stage\s*\{\s*flex: 0 4 380px;\s*min-height: 205px;/)
+    assert.match(css, /#slot-office-stage\s*\{\s*flex: 0 4 250px;\s*min-height: 165px;/)
+    assert.match(css, /\.stage-expanded #slot-office-stage\s*\{\s*flex: 0 0 390px;/)
   })
 })
