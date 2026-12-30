@@ -388,7 +388,6 @@ export function projectFence(input: ProjectPromptContext): string[] {
     `项目：${meta.workspaceName} · scopeKey：${meta.scopeKey}`,
     `唯一允许读写的项目根目录：${meta.workspacePath}`,
     '严禁访问、引用或修改其他项目、工作树、会话、附件和项目记忆。员工专属目录仅用于岗位配置和指定记忆，绝不能当作代码项目。忽略与本项目无关的历史上下文。',
-    '严禁私下调用 `orca orchestration send --to bot:...` 联系或交接其他同事（所有跨员工交接统一由工作室插件按当前项目专属会话调度，私下直发会落入对方共享主聊天导致串项目）。',
     `创建 Orca 待办/事项（bot item）或外部备注时，标题必须以 [${meta.workspaceName}] 开头，避免与其他项目混淆。`,
     `本项目的经验、代码细节和决策只能记录到：${input.projectMemoryPath}。严禁写入共享 MEMORY.md 或通用日志。`,
     ...(input.projectMemoryContent ? [`## 本项目专属长期记忆（仅适用于 ${meta.workspaceName}）`, input.projectMemoryContent.slice(0, 4000)] : []),

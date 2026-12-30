@@ -992,25 +992,54 @@ describe('V5 项目隔离红线', () => {
     } finally { await f.close() }
   })
 
-  test('V5.1 派活首行自动带 [项目名] 前缀、严禁私下跨 Bot 串聊并返回会话短指纹', async () => {
+  test('V5.1 派活首行自动带 [项目名] 前缀、不禁止同事对接、支持 [[HANDOFF:...]] 在本项目内直接对接任意同事并亮起绿线', async () => {
     const f = await fixture('orca-bot')
     try {
-      const { A, B } = f
-      const rA = await f.dispatch(A, false)
-      const rB = await f.dispatch(B, false)
+      const { A, B, worker } = f
+      const rA = await worker.request('studio.dispatchTask', { scopeKey: A, seatId: 'dev', prompt: '甲的需求' })
+      const rB = await worker.request('studio.dispatchTask', { scopeKey: B, seatId: 'dev', prompt: '乙的需求' })
       assert.equal(rA.outcome.delivered, true)
       assert.equal(rB.outcome.delivered, true)
       const firstLineA = f.launches[0].prompt.split(/\r?\n/)[0]
       const firstLineB = f.launches[1].prompt.split(/\r?\n/)[0]
       assert.ok(firstLineA.startsWith('[项目甲]'), `expected [项目甲] prefix, got: ${firstLineA}`)
       assert.ok(firstLineB.startsWith('[项目乙]'), `expected [项目乙] prefix, got: ${firstLineB}`)
-      assert.ok(f.launches[0].prompt.includes('严禁私下调用 `orca orchestration send --to bot:...`'))
+      // Never forbid cross-colleague coordination!
+      assert.ok(!f.launches[0].prompt.includes('严禁私下调用'))
+      assert.ok(f.launches[0].prompt.includes('[[HANDOFF:'))
       assert.ok(f.launches[0].prompt.includes('标题必须以 [项目甲] 开头'))
       const liveA = (await f.snap(A)).liveSeats.find((s) => s.seat.id === 'dev')
       const liveB = (await f.snap(B)).liveSeats.find((s) => s.seat.id === 'dev')
       assert.ok(liveA?.scopedSessionShortId && liveA.scopedSessionShortId.length === 6)
       assert.ok(liveB?.scopedSessionShortId && liveB.scopedSessionShortId.length === 6)
       assert.notEqual(liveA?.scopedSessionShortId, liveB?.scopedSessionShortId)
+
+      // Even when qa's default policy is report_to_boss & nextSeatId is null, boss-ordered [[HANDOFF:员工|...]] hands off directly inside project A!
+      const qaRun = await worker.request('studio.dispatchTask', {
+        scopeKey: A,
+        seatId: 'qa',
+        prompt: '把整改清单直接交接给员工去修复'
+      })
+      assert.equal(qaRun.outcome.delivered, true)
+      f.finish(
+        qaRun.outcome.sessionId!,
+        '已完成排查，整改清单如下：\n1. 修复按钮点击无响应\n\n[[HANDOFF:员工|请按整改清单逐项修复]]'
+      )
+      await f.poll()
+      const afterHandoffA = await f.snap(A)
+      const afterHandoffB = await f.snap(B)
+      // Raw [[HANDOFF:...]] marker is stripped from displayed report, and handoff card is logged in project A
+      const qaMsg = afterHandoffA.state.meetingFeed?.find((m) => m.kind === 'employee_report' && m.seatId === 'qa')
+      assert.ok(qaMsg?.content.includes('修复按钮点击无响应'))
+      assert.ok(!qaMsg?.content.includes('[[HANDOFF:'))
+      assert.ok(afterHandoffA.state.meetingFeed?.some((m) => m.kind === 'handoff' && m.content.includes('同事对接：质检 → 员工')))
+      // Active green handoff line lights up qa -> dev ONLY in project A, never in project B!
+      assert.deepEqual(
+        afterHandoffA.activeHandoffs?.map((h) => [h.fromSeatId, h.toSeatId]),
+        [['qa', 'dev']]
+      )
+      assert.equal(afterHandoffB.activeHandoffs?.length ?? 0, 0)
+      assert.equal(afterHandoffB.state.meetingFeed?.filter((m) => m.kind === 'handoff').length ?? 0, 0)
     } finally { await f.close() }
   })
 

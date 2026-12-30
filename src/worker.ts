@@ -295,11 +295,42 @@ function handoffInstruction(override: boolean | null | undefined, next: Employee
     : ''
 }
 
+const REPLY_HANDOFF_RE =
+  /^\s*\[\[HANDOFF\s*[:：]\s*@?([^\]|｜\r\n]+?)(?:\s*[|｜]\s*([^\]\r\n]*?))?\s*\]\]\s*$/gim
+
+export function extractReplyHandoffs(
+  rawReply: string,
+  seats: readonly Pick<EmployeeSeat, 'id' | 'name' | 'title'>[],
+  fromSeatId: string
+): { cleanText: string; handoffs: { targetSeatId: string; note: string }[] } {
+  const handoffs: { targetSeatId: string; note: string }[] = []
+  const seen = new Set<string>()
+  const norm = (s: string) => s.trim().toLowerCase()
+  const cleaned = String(rawReply || '')
+    .replace(REPLY_HANDOFF_RE, (full, rawTarget: string, rawNote?: string) => {
+      const targetKey = norm(rawTarget || '')
+      if (!targetKey || targetKey === '同事姓名') return full
+      const matched =
+        seats.find((s) => s.id !== fromSeatId && norm(s.name) === targetKey) ??
+        seats.find((s) => s.id !== fromSeatId && norm(s.title) === targetKey)
+      if (!matched) return full
+      if (!seen.has(matched.id)) {
+        seen.add(matched.id)
+        handoffs.push({ targetSeatId: matched.id, note: String(rawNote || '').trim() })
+      }
+      return ''
+    })
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  return { cleanText: cleaned || String(rawReply || '').trim(), handoffs }
+}
+
 export function buildDispatchPrompt(input: ProjectPromptContext & {
   seat: EmployeeSeat
   departmentName: string
   homeDir: string
   nextSeat: EmployeeSeat | null
+  colleagues?: readonly Pick<EmployeeSeat, 'id' | 'name' | 'title'>[]
   autoHandoffOverride?: boolean | null
   taskTitle: string
   prompt: string
@@ -319,6 +350,9 @@ export function buildDispatchPrompt(input: ProjectPromptContext & {
       ? '本次任务完成后自动交接给下一棒'
       : policyLabel(input.seat.handoffPolicy)
   const projectPrefix = input.scopeMeta?.workspaceName || '工作室'
+  const colleagueNames = (input.colleagues ?? [])
+    .filter((c) => c.id !== input.seat.id)
+    .map((c) => c.name)
   const lines = [
     `[${projectPrefix}] ${input.taskTitle}`,
     `【AI 公司工作室派活】${input.taskTitle}`,
@@ -329,7 +363,9 @@ export function buildDispatchPrompt(input: ProjectPromptContext & {
     `完工策略：${policy}`,
     reportOnly
       ? '下一棒：本次仅向老板汇报'
-      : input.nextSeat ? `下一棒同事：${input.nextSeat.name}（${input.nextSeat.title}）` : '下一棒：直接向老板汇报',
+      : input.nextSeat
+        ? `默认下一棒同事：${input.nextSeat.name}（${input.nextSeat.title}）`
+        : '默认下一棒：直接向老板汇报（老板若临时指定找其他同事对接或交接，以老板指令为准）',
     '',
     '## 岗位职责',
     input.seat.soulPurpose
@@ -390,7 +426,12 @@ export function buildDispatchPrompt(input: ProjectPromptContext & {
     '1. 严格按岗位职责与上述岗位规则执行，涉及代码请基于当前项目真实文件分析或实现；若包含 @文件路径 或图片附件请务必读取查看。',
     reportOnly
       ? '2. 完成后向老板分点总结核心产出与关键文件路径。'
-      : '2. 完成后用清晰的分点总结核心产出、关键文件路径与下一棒建议。'
+      : '2. 完成后用清晰的分点总结核心产出、关键文件路径与下一棒建议。',
+    ...(!reportOnly && colleagueNames.length > 0
+      ? [
+          `3. **当前项目内自由对接同事**：只要在当前项目内需要找任意同事对接协作，或老板命令你把产出/整改清单/任务交接给某位同事（可对接同事：${colleagueNames.join('、')}），不受默认下一棒配置限制，**直接执行、绝不要拒绝或让老板自己点转发**！只需在回复最末尾另起一行写 \`[[HANDOFF:同事姓名|给对方的一句话说明]]\`（可写多行对接多人），工作室会立刻自动派发到对方在当前项目的专属会话并亮起交接连线，同时严格隔离在当前项目内绝不串台。`
+        ]
+      : [])
   )
   const instruction = handoffInstruction(input.autoHandoffOverride, input.nextSeat)
   if (instruction) lines.push(instruction)
@@ -800,7 +841,14 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     let anyBusy = false
     let addedCount = 0
     let changed = false
-    const autoHandoffQueue: { scopeKey: string; fromSeat: EmployeeSeat; summary: string }[] = []
+    const autoHandoffQueue: {
+      scopeKey: string
+      fromSeat: EmployeeSeat
+      targetSeatId: string
+      note: string
+      summary: string
+      explicit: boolean
+    }[] = []
     for (const seat of state.seats) {
       const rt = scope.seatRuntime[seat.id]
       const id = rt?.sessionId
@@ -842,13 +890,15 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
           replyText = chat.lastSaid?.trim() || ''
         }
       }
-      if ((replyText && replyText !== last) || (optimisticWorkingUntil.get(key) ?? Infinity) < Date.now()) {
+      const parsedHandoff = extractReplyHandoffs(replyText, state.seats, seat.id)
+      const finalReplyText = parsedHandoff.cleanText
+      if ((replyText && replyText !== last && finalReplyText !== last) || (optimisticWorkingUntil.get(key) ?? Infinity) < Date.now()) {
         if (optimisticWorkingUntil.delete(key)) changed = true
         activeTaskNoteBySeat.delete(key)
       }
-      if (isSilentBotReply(replyText) || replyText === last || !canUseSessionForScope(id, scopeKey, seat.id)) continue
+      if (isSilentBotReply(finalReplyText) || finalReplyText === last || replyText === last || !canUseSessionForScope(id, scopeKey, seat.id)) continue
       const now = Date.now()
-      seat.lastReplyText = replyText
+      seat.lastReplyText = finalReplyText
       seat.hasUnreadReply = true
       seat.lastReplyAt = now
       changed = true
@@ -864,19 +914,41 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         departmentName: dept?.name,
         isOfficialBot: seat.bindingKind === 'orca-bot',
         modelLabel: formatModelDisplay(cachedCatalog, seat),
-        content: replyText,
-        dedupKey: `reply:${seat.id}:${replyText.slice(0, 120)}`,
+        content: finalReplyText,
+        dedupKey: `reply:${seat.id}:${finalReplyText.slice(0, 120)}`,
         unread: true,
         decisionState: 'pending'
       })
+      const queuedTargetIds = new Set<string>()
+      if (seat.pendingAutoHandoffOverride !== false) {
+        for (const reqHandoff of parsedHandoff.handoffs) {
+          if (queuedTargetIds.has(reqHandoff.targetSeatId)) continue
+          queuedTargetIds.add(reqHandoff.targetSeatId)
+          autoHandoffQueue.push({
+            scopeKey,
+            fromSeat: { ...seat },
+            targetSeatId: reqHandoff.targetSeatId,
+            note: reqHandoff.note,
+            summary: finalReplyText,
+            explicit: true
+          })
+        }
+      }
       const defaultHandoff =
         (seat.handoffPolicy === 'auto_handoff' || seat.handoffPolicy === 'cc_and_handoff') &&
         (seat.lastAutoHandoffAt ?? 0) < now - 5000
       const shouldHandoff = seat.pendingAutoHandoffOverride ?? defaultHandoff
       seat.pendingAutoHandoffOverride = null
-      if (shouldHandoff && seat.nextSeatId) {
+      if (shouldHandoff && seat.nextSeatId && !queuedTargetIds.has(seat.nextSeatId)) {
         seat.lastAutoHandoffAt = now
-        autoHandoffQueue.push({ scopeKey, fromSeat: { ...seat }, summary: replyText })
+        autoHandoffQueue.push({
+          scopeKey,
+          fromSeat: { ...seat },
+          targetSeatId: seat.nextSeatId,
+          note: '',
+          summary: finalReplyText,
+          explicit: false
+        })
       }
       addedCount++
     }
@@ -884,27 +956,32 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     for (const item of autoHandoffQueue) {
       if (!item.fromSeat.activeSessionId || !canUseSessionForScope(item.fromSeat.activeSessionId, item.scopeKey, item.fromSeat.id)) continue
       const saved = projectState(item.scopeKey)
-      const nextTarget = saved.seats.find((s) => s.id === item.fromSeat.nextSeatId)
+      const nextTarget = saved.seats.find((s) => s.id === item.targetSeatId)
       if (!nextTarget) continue
+      const promptBody = item.note
+        ? `请承接「${item.fromSeat.name}」的对接交接继续推进：\n交接说明：${item.note}\n\n上游完整内容：\n${item.summary.slice(0, 3000)}`
+        : `请承接 ${item.fromSeat.name} 的产出继续推进：\n${item.summary.slice(0, 3000)}`
+      const labelPrefix = item.explicit ? '同事对接' : '自动交接'
       const outcome = await dispatchSeat(
         saved, item.scopeKey,
         nextTarget,
-        `请承接 ${item.fromSeat.name} 的产出继续推进：\n${item.summary.slice(0, 2000)}`,
-        `自动交接：${item.fromSeat.name} → ${nextTarget.name}`,
-        { upstreamSummary: item.summary.slice(0, 2000), focusWindow: false, handoffFromSeatId: item.fromSeat.id }
+        promptBody,
+        `${labelPrefix}：${item.fromSeat.name} → ${nextTarget.name}`,
+        { upstreamSummary: item.summary.slice(0, 3000), focusWindow: false, handoffFromSeatId: item.fromSeat.id }
       )
       if (!outcome.delivered) continue
+      anyBusy = true
       const handoffAt = Date.now()
       // dispatchSeat saved the recipient's session and its own per-dispatch override.
       stateWithFeed = appendMeetingMessage(projectState(item.scopeKey), {
-        id: `meeting_handoff_${item.fromSeat.id}_${handoffAt}`,
+        id: `meeting_handoff_${item.fromSeat.id}_${nextTarget.id}_${handoffAt}`,
         kind: 'handoff',
         createdAt: handoffAt,
         seatId: item.fromSeat.id,
-        authorName: '老板指挥台',
+        authorName: item.explicit ? item.fromSeat.name : '老板指挥台',
         targetSeatIds: [nextTarget.id],
         targetNames: [nextTarget.name],
-        content: `自动交接：${item.fromSeat.name} → ${nextTarget.name}`,
+        content: `${labelPrefix}：${item.fromSeat.name} → ${nextTarget.name}${item.note ? `（${item.note}）` : ''}`,
         dedupKey: `handoff:${item.fromSeat.id}:${nextTarget.id}:${handoffAt}`,
         unread: false,
         decisionState: 'forwarded'
@@ -1624,6 +1701,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         departmentName: dept?.name ?? '未分配部门',
         homeDir,
         nextSeat,
+        colleagues: state.seats.filter((s) => s.id !== seat.id),
         autoHandoffOverride: opts?.autoHandoff,
         taskTitle,
         prompt,
