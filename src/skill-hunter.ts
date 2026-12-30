@@ -537,38 +537,76 @@ async function readSkillFrontmatter(skillMdPath: string): Promise<{ name?: strin
   }
 }
 
-async function discoverHostLocalSkills(): Promise<SkillCatalogEntry[]> {
+function hostSkillRoots(): string[] {
+  const home = path.resolve(os.homedir())
+  return ['.agents', '.claude', '.codex', '.gemini/config', '.orca'].map((dir) =>
+    path.join(home, dir, 'skills')
+  )
+}
+
+function isStrictChild(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate)
+  return !!rel && !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep)
+}
+
+async function trustedSkillRoot(root: string): Promise<string> {
   const home = os.homedir()
-  const roots = [
-    path.join(home, '.agents', 'skills'),
-    path.join(home, '.claude', 'skills'),
-    path.join(home, '.codex', 'skills'),
-    path.join(home, '.gemini', 'config', 'skills'),
-    path.join(home, '.orca', 'skills')
-  ]
+  await assertLocalPath(home, ...path.relative(home, root).split(path.sep))
+  const resolved = await realpath(root)
+  if (!isStrictChild(await realpath(home), resolved)) throw new Error('技能根目录越界')
+  return resolved
+}
+
+async function validateSkillDir(root: string, realRoot: string, dir: string): Promise<string | null> {
+  if (!isStrictChild(root, dir)) return null
+  await assertLocalPath(root, ...path.relative(root, dir).split(path.sep))
+  const realDir = await realpath(dir)
+  if (!isStrictChild(realRoot, realDir)) return null
+  const marker = path.join(realDir, 'SKILL.md')
+  const info = await lstat(marker)
+  if (!info.isFile() || info.nlink > 1 || !isStrictChild(realDir, await realpath(marker))) return null
+  return realDir
+}
+
+async function resolveHostSkill(source: string): Promise<string | null> {
+  if (!path.isAbsolute(source) || source.split(/[\\/]/).includes('..')) return null
+  const dir = path.resolve(source)
+  const root = hostSkillRoots().find((candidate) => isStrictChild(candidate, dir))
+  return root ? validateSkillDir(root, await trustedSkillRoot(root), dir) : null
+}
+
+// Inspect the entire source before replacing an installed skill. A copied link could
+// otherwise expose a file outside the skill when an agent opens it later.
+async function checkSkillContents(dir: string): Promise<void> {
+  for (const name of await readdir(dir)) {
+    const file = path.join(dir, name)
+    const info = await lstat(file)
+    if (info.isDirectory()) await checkSkillContents(file)
+    else if (!info.isFile() || info.nlink > 1) throw new Error('技能目录中存在链接或非常规文件')
+  }
+}
+
+async function discoverHostLocalSkills(): Promise<SkillCatalogEntry[]> {
   const found: SkillCatalogEntry[] = []
   const seen = new Set<string>()
 
-  for (const root of roots) {
+  for (const root of hostSkillRoots()) {
+    let realRoot: string
     let entries: string[]
     try {
-      entries = await readdir(root)
+      realRoot = await trustedSkillRoot(root)
+      entries = await readdir(realRoot)
     } catch {
       continue
     }
     for (const entryName of entries) {
       const skillDir = path.join(root, entryName)
-      const skillMd = path.join(skillDir, 'SKILL.md')
-      try {
-        const s = await stat(skillMd)
-        if (!s.isFile()) continue
-      } catch {
-        continue
-      }
+      const resolved = await validateSkillDir(root, realRoot, skillDir).catch(() => null)
+      if (!resolved) continue
       const slug = sanitizeSlug(entryName)
       if (!slug || seen.has(slug)) continue
       seen.add(slug)
-      const meta = await readSkillFrontmatter(skillMd)
+      const meta = await readSkillFrontmatter(path.join(resolved, 'SKILL.md'))
       found.push({
         slug,
         name: meta.name || entryName,
@@ -619,11 +657,18 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 8000): Promise<T
   }
 }
 
-async function fetchTextWithTimeout(url: string, timeoutMs = 10000): Promise<string | null> {
+async function fetchGithubSkill(rawUrl: string): Promise<string | null> {
+  const url = new URL(rawUrl)
+  if (url.protocol !== 'https:' || url.hostname !== 'raw.githubusercontent.com') return null
+  if (url.username || url.password || url.port) return null
   const ctrl = new AbortController()
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  const timer = setTimeout(() => ctrl.abort(), 12000)
   try {
-    const res = await fetch(url, { headers: { 'User-Agent': GH_HEADERS['User-Agent'] }, signal: ctrl.signal })
+    const res = await fetch(url.href, {
+      headers: { 'User-Agent': GH_HEADERS['User-Agent'] },
+      signal: ctrl.signal,
+      redirect: 'error'
+    })
     if (!res.ok) return null
     return await res.text()
   } catch {
@@ -804,13 +849,9 @@ async function mirrorSkillToAgentDirs(homeDir: string, slug: string): Promise<vo
   } catch {
     realSkillsRoot = path.resolve(skillsRoot).toLowerCase()
   }
-  const mirrorRoots = [
-    path.join(homeDir, '.agents', 'skills', slug),
-    path.join(homeDir, '.claude', 'skills', slug),
-    path.join(homeDir, '.codex', 'skills', slug)
-  ]
-  for (const dest of mirrorRoots) {
+  for (const agent of ['.agents', '.claude', '.codex']) {
     try {
+      const dest = await assertLocalPath(homeDir, agent, 'skills', slug)
       const destParent = path.dirname(dest)
       await mkdir(destParent, { recursive: true })
       const realDestParent = (await realpath(destParent)).toLowerCase()
@@ -832,17 +873,15 @@ export async function installSkillsToHome(
 ): Promise<{ installed: string[]; skipped: string[] }> {
   const installed: string[] = []
   const skipped: string[] = []
-  const skillsBase = path.join(homeDir, 'skills')
-  await mkdir(skillsBase, { recursive: true })
-
   for (const spec of specs) {
     const slug = sanitizeSlug(spec.slug)
     if (!slug) {
       skipped.push(spec.slug)
       continue
     }
-    const targetDir = path.join(skillsBase, slug)
     try {
+      const targetDir = await assertLocalPath(homeDir, 'skills', slug)
+      await assertLocalPath(targetDir, 'SKILL.md')
       if (spec.source === 'company-library') {
         const bundled = findBundledSkill(spec.slug) ?? findBundledSkill(slug)
         if (!bundled) {
@@ -852,10 +891,21 @@ export async function installSkillsToHome(
         await mkdir(targetDir, { recursive: true })
         await writeFile(path.join(targetDir, 'SKILL.md'), bundled.markdown, 'utf8')
       } else if (spec.source === 'host-local' && spec.sourceDir) {
+        const sourceDir = await resolveHostSkill(spec.sourceDir)
+        if (
+          !sourceDir ||
+          !path.relative(sourceDir, targetDir) ||
+          isStrictChild(sourceDir, targetDir) ||
+          isStrictChild(targetDir, sourceDir)
+        ) {
+          skipped.push(spec.slug)
+          continue
+        }
+        await checkSkillContents(sourceDir)
         await rm(targetDir, { recursive: true, force: true })
-        await cp(spec.sourceDir, targetDir, { recursive: true })
+        await cp(sourceDir, targetDir, { recursive: true })
       } else if (spec.source === 'github' && spec.rawUrl) {
-        const md = await fetchTextWithTimeout(spec.rawUrl, 12000)
+        const md = await fetchGithubSkill(spec.rawUrl)
         if (!md || !md.trim()) {
           skipped.push(spec.slug)
           continue

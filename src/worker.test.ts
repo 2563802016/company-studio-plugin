@@ -1,13 +1,149 @@
-﻿import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+﻿/// <reference types="node" />
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import type { CompanyState } from './protocol'
 import { type LiveAgentSessionRow, dispatchToOfficialBotScoped, normalizeSessionUuid, toOrcaSessionHandle } from './orca-cli-bridge'
-import { buildProjectMemorySlug, migrateEmployeeHomeToOfficialBot } from './skill-hunter'
+import {
+  buildProjectMemorySlug,
+  installSkillsToHome,
+  migrateEmployeeHomeToOfficialBot,
+  searchCompanySkills
+} from './skill-hunter'
 import * as workerMod from './worker'
 
 process.env.ORCA_COMPANY_STUDIO_DISABLE_CLI = '1'
+
+describe('Skill installation boundaries', () => {
+  async function withFixture(run: (home: string, target: string, requests: Request[]) => Promise<void>) {
+    const root = await mkdtemp(fileURLToPath(new URL('../.skill-install-', import.meta.url)))
+    const home = path.join(root, 'host')
+    const target = path.join(root, 'employee')
+    const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+    const previousHome = process.env[homeKey]
+    const previousFetch = globalThis.fetch
+    const requests: Request[] = []
+    try {
+      process.env[homeKey] = home
+      assert.equal(os.homedir(), home)
+      globalThis.fetch = async (input, init) => {
+        const request = new Request(input, init)
+        requests.push(request)
+        if (request.url.endsWith('/redirect')) return Response.redirect('https://evil.example/SKILL.md')
+        return new Response('# Fixture')
+      }
+      await mkdir(home)
+      await mkdir(target)
+      await run(home, target, requests)
+    } finally {
+      globalThis.fetch = previousFetch
+      if (previousHome === undefined) delete process.env[homeKey]
+      else process.env[homeKey] = previousHome
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+
+  test('rejects invalid GitHub URLs without any request or write', () =>
+    withFixture(async (_home, target, requests) => {
+      const specs = [
+        'http://127.0.0.1/',
+        'https://evil.example/SKILL.md',
+        'http://raw.githubusercontent.com/example/repo/main/SKILL.md',
+        'https://raw.githubusercontent.com.evil.example/SKILL.md',
+        'https://raw.githubusercontent.com@evil.example/SKILL.md',
+        'not a URL'
+      ].map((rawUrl, i) => ({ source: 'github' as const, slug: 'bad-' + i, rawUrl }))
+      const result = await installSkillsToHome(target, specs)
+      assert.deepEqual(result, { installed: [], skipped: specs.map((spec) => spec.slug) })
+      assert.equal(requests.length, 0)
+      assert.deepEqual(await readdir(target), [])
+    }))
+
+  test('requests only the allowed HTTPS origin and refuses redirects', () =>
+    withFixture(async (_home, target, requests) => {
+      const base = 'https://raw.githubusercontent.com/example/repo/main/'
+      const result = await installSkillsToHome(target, [
+        { source: 'github', slug: 'redirect', rawUrl: base + 'redirect' }
+      ])
+      assert.deepEqual(result, { installed: [], skipped: ['redirect'] })
+      assert.deepEqual(await readdir(target), [])
+      const valid = await installSkillsToHome(target, [
+        { source: 'github', slug: 'valid', rawUrl: base + 'SKILL.md' }
+      ])
+      assert.deepEqual(valid, { installed: ['valid'], skipped: [] })
+      assert.deepEqual(requests.map((req) => [req.url, req.redirect]), [
+        [base + 'redirect', 'error'], [base + 'SKILL.md', 'error']
+      ])
+    }))
+
+  test('rejects traversal, the home directory, links and non-file markers without writes', () =>
+    withFixture(async (home, target, requests) => {
+      const root = path.join(home, '.agents', 'skills')
+      const outside = root + '-other'
+      const nested = path.join(root, 'nested')
+      const linked = path.join(root, 'linked')
+      const marker = path.join(root, 'marker')
+      const missing = path.join(root, 'missing')
+      for (const dir of [home, root, outside, nested]) {
+        await mkdir(dir, { recursive: true })
+        await writeFile(path.join(dir, 'SKILL.md'), '# Outside')
+      }
+      await mkdir(missing)
+      await mkdir(path.join(marker, 'SKILL.md'), { recursive: true })
+      await symlink(outside, linked, 'junction')
+      await symlink(outside, path.join(nested, 'assets'), 'junction')
+      const specs = [
+        '../', home, root, outside, root + '/../skills-other', linked, nested, marker, missing
+      ].map((sourceDir, i) => ({ source: 'host-local' as const, slug: 'bad-' + i, sourceDir }))
+      const result = await installSkillsToHome(target, specs)
+      assert.deepEqual(result, { installed: [], skipped: specs.map((spec) => spec.slug) })
+      assert.equal(requests.length, 0)
+      assert.deepEqual(await readdir(target), [])
+      assert.ok(!(await searchCompanySkills()).some((item) => item.sourceDir === linked))
+    }))
+
+  test('discovers and installs skills from all five local roots', () =>
+    withFixture(async (home, target, requests) => {
+      const roots = ['.agents', '.claude', '.codex', '.gemini/config', '.orca']
+      const slugs = roots.map((_root, i) => 'fixture-' + i)
+      for (const [i, root] of roots.entries()) {
+        const skill = path.join(home, root, 'skills', slugs[i])
+        await mkdir(skill, { recursive: true })
+        await writeFile(path.join(skill, 'SKILL.md'), '# ' + slugs[i])
+      }
+      const found = await searchCompanySkills()
+      assert.deepEqual(found.map((item) => item.slug), slugs)
+      const result = await installSkillsToHome(target, found)
+      assert.deepEqual(result, { installed: slugs, skipped: [] })
+      for (const slug of slugs) {
+        assert.equal(await readFile(path.join(target, 'skills', slug, 'SKILL.md'), 'utf8'), '# ' + slug)
+      }
+      assert.equal(requests.length, 0)
+    }))
+
+  test('leaves an existing installation untouched when a trusted root is a junction', () =>
+    withFixture(async (home, target, requests) => {
+      const outside = path.join(home, 'other')
+      const existing = path.join(target, 'skills', 'keep')
+      const root = path.join(home, '.codex', 'skills')
+      await mkdir(path.dirname(root), { recursive: true })
+      await mkdir(path.join(outside, 'keep'), { recursive: true })
+      await writeFile(path.join(outside, 'keep', 'SKILL.md'), '# Untrusted')
+      await symlink(outside, root, 'junction')
+      await mkdir(existing, { recursive: true })
+      await writeFile(path.join(existing, 'SKILL.md'), '# Original')
+      const result = await installSkillsToHome(target, [
+        { source: 'host-local', slug: 'keep', sourceDir: path.join(root, 'keep') }
+      ])
+      assert.deepEqual(result, { installed: [], skipped: ['keep'] })
+      assert.equal(await readFile(path.join(existing, 'SKILL.md'), 'utf8'), '# Original')
+      assert.deepEqual(await readdir(target), ['skills'])
+      assert.deepEqual(await searchCompanySkills(), [])
+      assert.equal(requests.length, 0)
+    }))
+})
 
 describe('AI Company Studio worker', () => {
   test('normalizes structured-agent-session and orca_session_id handles reliably', () => {

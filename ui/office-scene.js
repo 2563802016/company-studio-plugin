@@ -1,4 +1,5 @@
 import * as THREE from './vendor/three.module.min.js'
+import { departmentAccent, esc } from './office-views.js'
 
 const BASE_FRUSTUM_H = 16.6
 const POLICY_COLORS = {
@@ -397,7 +398,7 @@ function buildWorld(parent, metrics) {
 
     const strip = new THREE.Mesh(
       new THREE.BoxGeometry(Math.min(1.8, w * 0.38), 0.07, 0.085),
-      new THREE.MeshStandardMaterial({ color: new THREE.Color(dept.accent || '#8a7b6b'), roughness: 0.5 })
+      new THREE.MeshStandardMaterial({ color: new THREE.Color(departmentAccent(dept.accent)), roughness: 0.5 })
     )
     strip.position.set(cx, pH + 0.068, cz - d / 2)
     parent.add(strip)
@@ -684,7 +685,7 @@ function buildEmptySeat(opts) {
   const ring = new THREE.Mesh(
     new THREE.TorusGeometry(0.76, 0.032, 8, 28),
     new THREE.MeshStandardMaterial({
-      color: new THREE.Color(dept.accent || '#8a7b6b'),
+      color: new THREE.Color(departmentAccent(dept.accent)),
       transparent: true,
       opacity: 0.36
     })
@@ -1107,16 +1108,17 @@ export class IsometricOfficeController {
     const sig = JSON.stringify([
       w,
       h,
-      rooms.map((r) => [r.dept.id, r.dept.name, r.occupied, r.capacity, r.left, r.top]),
+      rooms.map((r) => [r.dept.id, r.dept.name, r.dept.accent, r.occupied, r.capacity, r.left, r.top]),
       bubbles.map((b) => [
         b.liveSeat.seat.id,
+        b.liveSeat.seat.name,
         b.liveSeat.liveStatus,
         b.liveSeat.liveBubbleText,
         b.left,
         b.top
       ]),
       empties.map((e) => [e.dept.id, e.seatIndex, e.left, e.top]),
-      routes.map((rt) => [rt.fromId, rt.toId, rt.policy, rt.isRelated, rt.x1, rt.y1, rt.x2, rt.y2]),
+      routes.map((rt) => [rt.fromId, rt.toId, rt.fromName, rt.toName, rt.policy, rt.isRelated, rt.x1, rt.y1, rt.x2, rt.y2]),
       this.selectedSeatId
     ])
     if (sig === this.lastSig) return
@@ -1137,7 +1139,7 @@ export class IsometricOfficeController {
         badge.style.top = `${Math.max(14, rt.peakY - 24)}px`
         badge.style.setProperty('--route-col', rt.colorHex)
         badge.title = `${rt.fromName} → ${rt.toName}（${POLICY_SHORT[rt.policy] || '交接'}）`
-        badge.innerHTML = `<span>${rt.fromName}</span><span class="route-arrow">➜</span><span>${rt.toName}</span>`
+        badge.innerHTML = `<span>${esc(rt.fromName)}</span><span class="route-arrow">➜</span><span>${esc(rt.toName)}</span>`
         badge.onclick = (ev) => {
           ev.stopPropagation()
           this.triggerHandoffDemo()
@@ -1155,7 +1157,7 @@ export class IsometricOfficeController {
       btn.style.left = `${r.left}px`
       btn.style.top = `${r.top}px`
       btn.title = `${r.dept.name}（${r.occupied}/${r.capacity} 工位 · 点击管理）`
-      btn.innerHTML = `<span class="room-dot" style="background:${r.dept.accent || '#8a7b6b'}"></span><span>${r.dept.name}</span><span class="room-cap">${r.occupied}/${r.capacity}</span>`
+      btn.innerHTML = `<span class="room-dot" style="background:${departmentAccent(r.dept.accent)}"></span><span>${esc(r.dept.name)}</span><span class="room-cap">${esc(r.occupied)}/${esc(r.capacity)}</span>`
       btn.onclick = (ev) => {
         ev.stopPropagation()
         this.callbacks.onClickDepartment?.(r.dept.id)
@@ -1195,7 +1197,7 @@ export class IsometricOfficeController {
         ls.liveStatus === 'working'
           ? '<span class="spin-ring" style="width:9px;height:9px;border-width:1.6px;"></span>'
           : `<span class="status-dot" style="background:${dot}"></span>`
-      btn.innerHTML = `<div class="emp-bubble-name">${indicator}<span class="truncate">${ls.seat.name}</span></div><div class="emp-bubble-text">${ls.liveBubbleText}</div>`
+      btn.innerHTML = `<div class="emp-bubble-name">${indicator}<span class="truncate">${esc(ls.seat.name)}</span></div><div class="emp-bubble-text">${esc(ls.liveBubbleText)}</div>`
       btn.onclick = (ev) => {
         ev.stopPropagation()
         this.callbacks.onSelectSeat(ls.seat.id, { openAnswerIfReady: true })

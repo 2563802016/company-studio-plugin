@@ -23,8 +23,7 @@ import {
   renderSettingsDrawer,
   renderSidebarQuickRouting,
   renderVoiceControlMarkup,
-  renderWorkflowPage,
-  ROLE_PRESETS
+  renderWorkflowPage
 } from './office-views.js'
 
 const MODE = document.body.dataset.mode === 'sidebar' ? 'sidebar' : 'hall'
@@ -191,7 +190,6 @@ const createUiState = () => ({
   skillQuery: '',
   skillCatalog: [],
   hireDeptId: 'growth',
-  hireRoleId: 'custom',
   hireName: '',
   hireTitle: '',
   hireAgent: 'antigravity',
@@ -200,8 +198,7 @@ const createUiState = () => ({
   hirePolicy: 'report_to_boss',
   hireNextId: '',
   hireLookIdx: 7,
-  hirePurpose: '',
-  hireSkills: []
+  hirePurpose: ''
 })
 const ui = createUiState()
 
@@ -3447,21 +3444,6 @@ function bindHrPageEvents() {
   })
 
   // Hire employee form (supports custom role!)
-  rootEl.querySelectorAll('[data-hire-preset]').forEach((btn) => {
-    btn.onclick = () => {
-      const p = ROLE_PRESETS.find((r) => r.roleId === btn.dataset.hirePreset)
-      if (!p) return
-      ui.hireRoleId = p.roleId
-      ui.hireName = p.name
-      ui.hireTitle = p.title
-      ui.hirePolicy = p.policy
-      ui.hireLookIdx = p.lookIdx
-      ui.hirePurpose = p.purpose
-      ui.hireSkills = [...p.skills]
-      renderDynamic()
-    }
-  })
-
   const hName = document.getElementById('hire-name')
   const hTitle = document.getElementById('hire-title')
   const hDept = document.getElementById('hire-dept')

@@ -31,81 +31,6 @@ export const LOOK_SWATCHES = [
   { outfitColor: '#6cc0d9', chairColor: '#5cb0c9', hairColor: '#2c3a47', hairStyle: 'bob', accessory: 'none' }
 ]
 
-export const ROLE_PRESETS = [
-  {
-    roleId: 'pm',
-    name: '林产品',
-    title: '产品经理',
-    policy: 'report_to_boss',
-    skills: ['prd-authoring', 'codebase-business-audit'],
-    lookIdx: 0,
-    purpose: '负责产品需求与代码业务梳理，产出结构化 PRD 与验收清单。'
-  },
-  {
-    roleId: 'ui',
-    name: '苏视觉',
-    title: 'UI 设计师',
-    policy: 'auto_handoff',
-    skills: ['ui-design-system', 'interactive-prototype'],
-    lookIdx: 1,
-    purpose: '负责视觉风格、界面组件规范与高保真交互原型。'
-  },
-  {
-    roleId: 'dev',
-    name: '陈架构',
-    title: '全栈开发',
-    policy: 'auto_handoff',
-    skills: ['fullstack-architecture', 'code-review-rigor', 'codebase-business-audit'],
-    lookIdx: 2,
-    purpose: '负责高质量代码实现、架构设计与构建验证。'
-  },
-  {
-    roleId: 'qa',
-    name: '周质量',
-    title: '测试验收',
-    policy: 'report_to_boss',
-    skills: ['qa-acceptance-plan', 'code-review-rigor'],
-    lookIdx: 5,
-    purpose: '负责验收测试、边界排查与上线质量把关。'
-  },
-  {
-    roleId: 'video',
-    name: '陆剪辑',
-    title: '视频剪辑',
-    policy: 'report_to_boss',
-    skills: ['short-video-script', 'ffmpeg-video-editing'],
-    lookIdx: 3,
-    purpose: '负责短视频分镜脚本、成片剪辑与多平台发布。'
-  },
-  {
-    roleId: 'growth',
-    name: '小橙运营',
-    title: '增长运营',
-    policy: 'cc_and_handoff',
-    skills: ['growth-content-ops', 'short-video-script'],
-    lookIdx: 6,
-    purpose: '负责选题策划、多平台分发文案与转化复盘。'
-  },
-  {
-    roleId: 'hr',
-    name: '安人事',
-    title: '人事 · 技能与规则官',
-    policy: 'report_to_boss',
-    skills: ['hr-skill-hunter'],
-    lookIdx: 4,
-    purpose: '负责为员工制定岗位规则、搜寻并安装专属 Skills 与组织编制安排。'
-  },
-  {
-    roleId: 'custom',
-    name: '',
-    title: '',
-    policy: 'report_to_boss',
-    skills: [],
-    lookIdx: 7,
-    purpose: ''
-  }
-]
-
 const DECISION_META = {
   pending: { label: '待处理', cls: 'pending' },
   replied: { label: '已回复', cls: 'replied' },
@@ -121,6 +46,10 @@ const IMAGE_ATTACH_SVG = `
     <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path>
   </svg>
 `
+
+export function departmentAccent(value) {
+  return typeof value === 'string' && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(value) ? value : '#8a7b6b'
+}
 
 export function esc(str) {
   return String(str ?? '')
@@ -1242,7 +1171,7 @@ export function renderBottomWorkspace(snap, selected, ui) {
               return `
                 <div class="cubicle-card${sel?.seat.departmentId === dept.id ? ' highlight' : ''}">
                   <div class="cubicle-head">
-                    <span class="room-dot" style="background:${esc(dept.accent || '#8a7b6b')}"></span>
+                    <span class="room-dot" style="background:${departmentAccent(dept.accent)}"></span>
                     ${
                       isLockedDept
                         ? `<strong style="font-size:13px;flex:1;">${esc(dept.name)}</strong><span class="gh-badge">固定</span>`
@@ -2270,7 +2199,7 @@ export function renderCubiclesDrawer(snap, ui) {
                     return `
               <div class="cubicle-card${isHl ? ' highlight' : ''}">
                 <div class="cubicle-head">
-                  <span class="room-dot" style="background:${esc(dept.accent || '#8a7b6b')}"></span>
+                  <span class="room-dot" style="background:${departmentAccent(dept.accent)}"></span>
                   ${
                     isLockedDept
                       ? `<strong style="font-size:13px;flex:1;">${esc(dept.name)}</strong><span class="gh-badge">固定独立岗位</span>`
