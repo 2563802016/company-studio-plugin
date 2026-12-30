@@ -1,0 +1,4 @@
+{
+  "schema": "company-studio/v1",
+  "note": "这是 AI 公司工作室（Company Studio）的 2.5D 办公室大厅入口文件。实时组织架构、部门隔间与工作树状态保存在 Orca 插件安全存储中。"
+}

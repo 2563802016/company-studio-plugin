@@ -1,0 +1,109 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "company-studio",
+  "name": "AI 公司工作室",
+  "version": "3.0.0",
+  "description": "2.5D 极简多智能体协作工作室：全局项目切换、局内不跳窗派活与回答弹窗、活工位与自由增删隔间、安人事规则委托与技能猎手。",
+  "license": "MIT",
+  "icon": "assets/icon.png",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "studio-sidebar",
+        "title": "AI 公司工作室",
+        "icon": "bot",
+        "entry": "ui/sidebar.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "company-hall",
+        "title": "2.5D 公司大厅",
+        "extensions": [".company-studio.json", ".orca-company"],
+        "entry": "ui/office.html",
+        "priority": "default",
+        "contentKind": "text",
+        "frame": "any"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "new-company-hall",
+        "title": "新建 AI 公司大厅 (.company-studio.json)",
+        "extension": ".company-studio.json",
+        "template": "templates/default.company-studio.json"
+      }
+    ],
+    "commands": [
+      {
+        "id": "open-hall",
+        "title": "AI 公司工作室：全屏打开 2.5D 公司大厅",
+        "when": "global"
+      },
+      {
+        "id": "refresh-state",
+        "title": "AI 公司工作室：刷新员工与模型列表",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "open-hall",
+        "key": "Mod+Shift+O",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "company-hall-btn",
+        "text": "公司大厅",
+        "icon": "bot",
+        "tone": "accent",
+        "tooltip": "点击在主区域全屏打开 2.5D AI 公司大厅 (Ctrl+Shift+O)",
+        "alignment": "left",
+        "command": "open-hall"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.changed" },
+      { "on": "workspace.created" }
+    ],
+    "settings": [
+      {
+        "key": "companyName",
+        "title": "公司名称",
+        "description": "显示在 2.5D 办公室与工作树顶部的公司名称。",
+        "type": "string",
+        "default": "AI 智造公司",
+        "placeholder": "AI 智造公司"
+      },
+      {
+        "key": "employeesRoot",
+        "title": "新员工独立目录（可选）",
+        "description": "通过 HR 招聘的独立岗位员工目录，留空默认使用 ~/.orca/company-studio/employees。",
+        "type": "string",
+        "default": "",
+        "placeholder": "留空使用默认路径"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "notifications:show" }
+  ]
+}

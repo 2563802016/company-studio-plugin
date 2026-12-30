@@ -1,0 +1,636 @@
+import { execFile } from 'node:child_process'
+import { accessSync, constants as fsConstants } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { promisify } from 'node:util'
+import type { InstalledAgentCatalog, OfficialBotInfo } from './protocol'
+
+const execFileAsync = promisify(execFile)
+
+let logger: ((msg: string) => void) | null = null
+let cachedExePath: string | null = null
+
+export function setCliLogger(fn: (msg: string) => void): void {
+  logger = fn
+}
+
+function logCli(msg: string): void {
+  logger?.(`[company-studio cli] ${msg}`)
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    accessSync(filePath, fsConstants.F_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function resolveOrcaExecutable(): string {
+  if (cachedExePath && isExecutableFile(cachedExePath)) {
+    return cachedExePath
+  }
+  const isWin = process.platform === 'win32'
+  const candidates: string[] = []
+
+  const envCmd = process.env.ORCA_CLI_COMMAND?.trim()
+  if (envCmd) {
+    if (isWin && envCmd.toLowerCase().endsWith('.cmd')) {
+      candidates.push(envCmd.slice(0, -4) + '.exe')
+    }
+    candidates.push(envCmd)
+  }
+
+  if (isWin) {
+    const execDir = path.dirname(process.execPath)
+    candidates.push(
+      path.join(execDir, 'orca.exe'),
+      path.resolve(execDir, '..', 'bin', 'orca.exe'),
+      path.resolve(execDir, 'resources', 'bin', 'orca.exe')
+    )
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
+    candidates.push(
+      path.join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe'),
+      path.join(localAppData, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')
+    )
+    const rawPath = process.env.PATH || process.env.Path || ''
+    for (const seg of rawPath.split(';')) {
+      const trimmed = seg.trim().replace(/^"|"$/g, '')
+      if (trimmed) {
+        candidates.push(path.join(trimmed, 'orca.exe'))
+      }
+    }
+  } else {
+    const execDir = path.dirname(process.execPath)
+    candidates.push(
+      path.join(execDir, 'orca'),
+      path.resolve(execDir, '..', 'bin', 'orca'),
+      '/Applications/Orca.app/Contents/Resources/bin/orca',
+      '/usr/local/bin/orca'
+    )
+  }
+
+  for (const cand of candidates) {
+    if (path.isAbsolute(cand) && isExecutableFile(cand)) {
+      cachedExePath = cand
+      return cand
+    }
+  }
+  return envCmd || 'orca'
+}
+
+function buildCleanCliEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  // Prevent inherited Electron/Bun worker flags from interfering with standalone orca.exe
+  delete env.ELECTRON_RUN_AS_NODE
+  delete env.BUN_BE_BUN
+  delete env.BUN_OPTIONS
+  if (!env.ORCA_USER_DATA_PATH && process.platform === 'win32') {
+    const appData = env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')
+    env.ORCA_USER_DATA_PATH = path.join(appData, 'orca')
+  }
+  return env
+}
+
+function parseJsonFromStdout(raw: string): unknown {
+  const cleaned = raw.replace(/^\uFEFF/, '').trim()
+  try {
+    return JSON.parse(cleaned)
+  } catch {
+    const firstBrace = cleaned.indexOf('{')
+    const lastBrace = cleaned.lastIndexOf('}')
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1))
+    }
+    throw new Error(`CLI 返回非 JSON 内容：${cleaned.slice(0, 160)}`)
+  }
+}
+
+export async function runOrcaJson<T>(
+  args: string[],
+  timeoutMs = 25000
+): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
+  if (process.env.ORCA_COMPANY_STUDIO_DISABLE_CLI === '1') {
+    return { ok: false, error: 'CLI disabled in test mode' }
+  }
+  const bin = resolveOrcaExecutable()
+  try {
+    const { stdout } = await execFileAsync(bin, [...args, '--json'], {
+      timeout: timeoutMs,
+      maxBuffer: 12 * 1024 * 1024,
+      windowsHide: true,
+      env: buildCleanCliEnv()
+    })
+    const parsed = parseJsonFromStdout(stdout) as {
+      ok?: boolean
+      result?: T
+      error?: { message?: string; code?: string }
+    }
+    if (parsed && parsed.ok === false) {
+      const errMsg = parsed.error?.message || parsed.error?.code || 'CLI error'
+      logCli(`command "${args.slice(0, 3).join(' ')}" returned error: ${errMsg}`)
+      return { ok: false, error: errMsg }
+    }
+    return { ok: true, data: (parsed?.result ?? parsed) as T }
+  } catch (err) {
+    const errObj = err as { stdout?: string; stderr?: string; message?: string }
+    if (errObj?.stdout) {
+      try {
+        const parsed = parseJsonFromStdout(errObj.stdout) as {
+          error?: { message?: string; code?: string }
+        }
+        if (parsed?.error?.message) {
+          logCli(`command "${args.slice(0, 3).join(' ')}" failed: ${parsed.error.message}`)
+          return { ok: false, error: parsed.error.message }
+        }
+      } catch {
+        // fall through to generic error message
+      }
+    }
+    const detail = errObj?.stderr?.trim() || errObj?.message || String(err)
+    logCli(`exec "${bin} ${args.slice(0, 3).join(' ')}" failed: ${detail}`)
+    return { ok: false, error: detail }
+  }
+}
+
+export type WorktreePsEntry = {
+  displayName: string
+  path: string
+  addressWorktree: string
+  worktreeId?: string | null
+  bot?: string | null
+  botHome?: boolean
+}
+
+export async function fetchWorktreePs(): Promise<WorktreePsEntry[]> {
+  const res = await runOrcaJson<{
+    worktrees?: {
+      displayName?: string
+      path?: string
+      worktreeId?: string
+      bot?: string | null
+      botHome?: boolean
+      address?: { worktree?: string }
+    }[]
+  }>(['worktree', 'ps'])
+  if (!res.ok) {
+    return []
+  }
+  return (res.data.worktrees ?? [])
+    .filter((w) => w.path && (w.address?.worktree || w.worktreeId))
+    .map((w) => ({
+      displayName: w.displayName || '',
+      path: w.path!,
+      addressWorktree: w.address?.worktree || w.worktreeId || '',
+      worktreeId: w.worktreeId ?? w.address?.worktree ?? null,
+      bot: w.bot ?? null,
+      botHome: Boolean(w.botHome)
+    }))
+}
+
+export type OfficialBotChatSummary = {
+  id: string
+  title: string
+  home: boolean
+  lastActivityAt: number
+  lastAsked: string | null
+  lastSaid: string | null
+  closed: boolean
+}
+
+export async function fetchOfficialBotChats(botName: string): Promise<OfficialBotChatSummary[]> {
+  const res = await runOrcaJson<{
+    chats?: {
+      id: string
+      title?: string
+      home?: boolean
+      lastActivityAt?: number
+      lastAsked?: string | null
+      lastSaid?: string | null
+      closed?: boolean
+    }[]
+  }>(['bot', 'chats', '--bot', botName], 12000)
+  if (!res.ok) return []
+  return (res.data.chats ?? []).map((c) => ({
+    id: c.id,
+    title: c.title || 'Home',
+    home: Boolean(c.home),
+    lastActivityAt: typeof c.lastActivityAt === 'number' ? c.lastActivityAt : 0,
+    lastAsked: c.lastAsked ?? null,
+    lastSaid: c.lastSaid ?? null,
+    closed: Boolean(c.closed)
+  }))
+}
+
+export async function fetchOfficialBots(worktrees?: readonly WorktreePsEntry[]): Promise<{
+  bots: OfficialBotInfo[]
+  warning: string | null
+}> {
+  const res = await runOrcaJson<{
+    bots?: {
+      id: string
+      name: string
+      agent: string
+      paused?: boolean
+      specialty?: string
+      chats?: { count?: number; home?: boolean }
+    }[]
+  }>(['bot', 'list'])
+  if (!res.ok) {
+    return { bots: [], warning: `读取官方 Bot 列表失败：${res.error}` }
+  }
+  const wtList = worktrees ?? []
+  const bots: OfficialBotInfo[] = (res.data.bots ?? []).map((b) => {
+    const matchedWt =
+      wtList.find((w) => w.botHome && w.bot === b.name) ??
+      wtList.find((w) => w.bot === b.name) ??
+      wtList.find((w) => w.displayName === b.name && (w.worktreeId?.startsWith('folder:') || w.addressWorktree.startsWith('folder:')))
+    return {
+      id: b.id,
+      name: b.name,
+      agent: b.agent,
+      paused: Boolean(b.paused),
+      specialty: b.specialty ?? '',
+      chatCount: b.chats?.count ?? 0,
+      hasHome: Boolean(b.chats?.home),
+      homePath: matchedWt?.path ?? null,
+      workspaceId: matchedWt?.worktreeId ?? null
+    }
+  })
+  return { bots, warning: null }
+}
+
+export async function fetchAgentCatalog(): Promise<{
+  catalog: InstalledAgentCatalog[]
+  warning: string | null
+}> {
+  const [installedRes, modelsRes] = await Promise.all([
+    runOrcaJson<{ agents?: { id: string; name: string; default?: boolean }[] }>(
+      ['agent', 'installed'],
+      20000
+    ),
+    runOrcaJson<
+      {
+        agent: string
+        models?: {
+          id: string
+          label?: string
+          description?: string
+          isDefault?: boolean
+          defaultEffort?: string | null
+          efforts?: { value: string; label?: string }[]
+        }[]
+      }[]
+    >(['agent', 'models'], 30000)
+  ])
+
+  if (!installedRes.ok) {
+    return {
+      catalog: [],
+      warning: `未能连接 Orca CLI (${resolveOrcaExecutable()})：${installedRes.error}`
+    }
+  }
+
+  const modelsByAgent = new Map<string, InstalledAgentCatalog['models']>()
+  if (modelsRes.ok && Array.isArray(modelsRes.data)) {
+    for (const entry of modelsRes.data) {
+      modelsByAgent.set(
+        entry.agent,
+        (entry.models ?? []).map((m) => ({
+          id: m.id,
+          label: m.label || m.id,
+          ...(m.description ? { description: m.description } : {}),
+          isDefault: Boolean(m.isDefault),
+          defaultEffort: m.defaultEffort ?? m.efforts?.[0]?.value ?? null,
+          efforts: (m.efforts ?? []).map((e) => ({
+            value: e.value,
+            label: e.label || e.value
+          }))
+        }))
+      )
+    }
+  }
+
+  const catalog: InstalledAgentCatalog[] = (installedRes.data.agents ?? []).map((a) => ({
+    id: a.id,
+    name: a.name || a.id,
+    isDefault: Boolean(a.default),
+    models: modelsByAgent.get(a.id) ?? []
+  }))
+
+  const warning = !modelsRes.ok ? `模型列表读取提示：${modelsRes.error}` : null
+  return { catalog, warning }
+}
+
+export async function setOfficialBotModel(input: {
+  botNameOrId: string
+  agent: string
+  model?: string | null
+  effort?: string | null
+}): Promise<{ ok: boolean; detail: string }> {
+  const args = ['bot', 'set', '--bot', input.botNameOrId, '--agent', input.agent]
+  if (input.model && input.model.trim()) {
+    args.push('--model', input.model.trim())
+  } else {
+    args.push('--model', 'default')
+  }
+  if (input.effort && input.effort.trim()) {
+    args.push('--effort', input.effort.trim())
+  } else {
+    args.push('--effort', 'default')
+  }
+  const res = await runOrcaJson<unknown>(args)
+  if (!res.ok) {
+    return { ok: false, detail: res.error }
+  }
+  return { ok: true, detail: '已同步更新正式版 Orca Bot 的 Agent 与模型配置。' }
+}
+
+export async function dispatchToOfficialBot(input: {
+  botName: string
+  subject: string
+  body: string
+  newChat?: boolean
+  worktreeId?: string | null
+  agent?: string | null
+}): Promise<{ delivered: boolean; detail: string; sessionId?: string | null }> {
+  const fullText = input.subject?.trim()
+    ? `【${input.subject.trim()}】\n\n${input.body}`
+    : input.body
+
+  // If newChat requested and we know the bot's folder worktree, start a fresh chat inside the bot home
+  if (input.newChat && input.worktreeId) {
+    const launchRes = await launchStudioChatViaCli({
+      worktreeSelector: input.worktreeId,
+      agent: input.agent || 'antigravity',
+      prompt: fullText,
+      focus: false
+    })
+    if (launchRes.delivered) {
+      return {
+        delivered: true,
+        sessionId: launchRes.sessionId ?? null,
+        detail: `已为左侧官方 Bot「${input.botName}」开启新会话并开始处理…`
+      }
+    }
+  }
+
+  // Primary official path: send directly to the official Bot's Home Chat via `orca agent send`
+  // (works from plugin workers without ORCA_TERMINAL_HANDLE and delivers as owner's direct message!)
+  const chats = await fetchOfficialBotChats(input.botName)
+  const targetChat = chats.find((c) => c.home && !c.closed) ?? chats.find((c) => c.home) ?? chats[0]
+
+  if (targetChat?.id) {
+    const handle = toOrcaSessionHandle(targetChat.id) ?? `orca_session_id:${targetChat.id}`
+    let sendRes = await sendToExistingSession(handle, fullText)
+    if (!sendRes.delivered) {
+      // If the chat was closed/sleeping, wake it once then retry
+      await runOrcaJson<unknown>(['bot', 'chats', 'open', targetChat.id, '--bot', input.botName]).catch(() => {})
+      sendRes = await sendToExistingSession(handle, fullText)
+    }
+    if (sendRes.delivered) {
+      return {
+        delivered: true,
+        sessionId: handle,
+        detail: `已直发到左侧官方 Bot「${input.botName}」的主聊天，正在后台执行…`
+      }
+    }
+    return {
+      delivered: false,
+      detail: `发送到官方 Bot「${input.botName}」主聊天失败：${sendRes.detail}`
+    }
+  }
+
+  // Brand-new bot with no Home Chat yet: launch first chat in its bot folder worktree
+  if (input.worktreeId) {
+    const launchRes = await launchStudioChatViaCli({
+      worktreeSelector: input.worktreeId,
+      agent: input.agent || 'antigravity',
+      prompt: fullText,
+      focus: false
+    })
+    if (launchRes.delivered) {
+      return {
+        delivered: true,
+        sessionId: launchRes.sessionId ?? null,
+        detail: `已唤醒左侧官方 Bot「${input.botName}」并开始处理…`
+      }
+    }
+    return { delivered: false, detail: launchRes.detail }
+  }
+
+  return {
+    delivered: false,
+    detail: `官方 Bot「${input.botName}」尚无主聊天，请先在左侧 Bots 列表点击一次它以激活主聊天。`
+  }
+}
+
+export async function openOfficialBotChat(
+  botName: string
+): Promise<{ opened: boolean; message: string }> {
+  const chats = await fetchOfficialBotChats(botName)
+  const target = chats.find((c) => c.home && !c.closed) ?? chats[0]
+  if (!target) {
+    return {
+      opened: false,
+      message: `官方 Bot「${botName}」尚无打开的会话，请在左侧 Bots 列表中点击一次它以激活主聊天。`
+    }
+  }
+  const openRes = await runOrcaJson<unknown>([
+    'bot',
+    'chats',
+    'open',
+    target.id,
+    '--bot',
+    botName,
+    '--focus'
+  ])
+  if (!openRes.ok) {
+    return { opened: false, message: `打开官方 Bot 对话窗失败：${openRes.error}` }
+  }
+  return { opened: true, message: `已切换到左侧官方 Bot「${botName}」的主聊天。` }
+}
+
+export function normalizeSessionUuid(raw: string | null | undefined): string | null {
+  if (!raw) return null
+  let s = raw.trim()
+  if (!s) return null
+  if (s.startsWith('orca_session_id:')) s = s.slice('orca_session_id:'.length)
+  if (s.startsWith('structured-agent-session-')) s = s.slice('structured-agent-session-'.length)
+  const colonIdx = s.indexOf(':')
+  if (colonIdx > 0) s = s.slice(0, colonIdx)
+  return s.trim() || null
+}
+
+export function toOrcaSessionHandle(raw: string | null | undefined): string | null {
+  const uuid = normalizeSessionUuid(raw)
+  return uuid ? `orca_session_id:${uuid}` : null
+}
+
+export async function launchStudioChatViaCli(input: {
+  worktreeSelector: string
+  agent: string
+  model?: string | null
+  effort?: string | null
+  prompt: string
+  focus?: boolean
+}): Promise<{ delivered: boolean; detail: string; sessionId?: string | null }> {
+  const args = [
+    'agent',
+    'launch',
+    '--worktree',
+    input.worktreeSelector,
+    '--agent',
+    input.agent,
+    '--surface',
+    'chat'
+  ]
+  if (input.focus === true) {
+    args.push('--focus')
+  }
+  const model = input.model?.trim()
+  const effort = input.effort?.trim()
+  if (model) {
+    args.push('--model', model)
+    // Orca CLI enforces that --effort is only valid alongside --model
+    if (effort) {
+      args.push('--effort', effort)
+    }
+  }
+  args.push('--prompt', input.prompt)
+
+  const res = await runOrcaJson<{
+    outcome?: { kind?: string; handle?: string; sessionId?: string }
+    prompt?: { outcome?: string }
+  }>(args, 30000)
+
+  if (!res.ok) {
+    return { delivered: false, detail: res.error }
+  }
+  const rawHandle = res.data.outcome?.sessionId ?? res.data.outcome?.handle ?? null
+  const handle = toOrcaSessionHandle(rawHandle) ?? rawHandle
+  return {
+    delivered: true,
+    sessionId: handle,
+    detail: `已通过 ${input.agent}${model ? ` / ${model}` : ''}${effort ? ` (${effort})` : ''} 开始处理`
+  }
+}
+
+export async function sendToExistingSession(
+  sessionId: string,
+  prompt: string
+): Promise<{ delivered: boolean; detail: string }> {
+  const handle = toOrcaSessionHandle(sessionId) ?? sessionId
+  const res = await runOrcaJson<unknown>(['agent', 'send', handle, prompt], 25000)
+  if (!res.ok) {
+    return { delivered: false, detail: res.error }
+  }
+  return { delivered: true, detail: '已发送到当前员工会话，正在后台处理…' }
+}
+
+export type SessionChatTurn = {
+  role: 'user' | 'assistant' | 'tool'
+  text: string
+}
+
+type SessionOutputItem = { kind?: string; role?: string; name?: string; state?: string; text?: string; content?: string }
+
+export async function readAgentSessionOutput(
+  sessionId: string
+): Promise<{ ok: boolean; state: string | null; text: string; turns: SessionChatTurn[] }> {
+  const handle = toOrcaSessionHandle(sessionId) ?? sessionId
+  const res = await runOrcaJson<{
+    state?: string | null
+    entries?: SessionOutputItem[]
+    messages?: SessionOutputItem[]
+  }>(['agent', 'read', handle, '--limit', '16'], 15000)
+  if (!res.ok) {
+    return { ok: false, state: null, text: `读取对话失败：${res.error}`, turns: [] }
+  }
+  const items = res.data.entries ?? res.data.messages ?? []
+  const turns: SessionChatTurn[] = []
+  let pendingTools: string[] = []
+  const flushTools = () => {
+    if (pendingTools.length === 0) return
+    const counts = new Map<string, number>()
+    for (const name of pendingTools) counts.set(name, (counts.get(name) ?? 0) + 1)
+    const summary = [...counts.entries()]
+      .map(([name, cnt]) => (cnt > 1 ? `${name} ×${cnt}` : name))
+      .join(' · ')
+    turns.push({ role: 'tool', text: summary })
+    pendingTools = []
+  }
+
+  for (const m of items) {
+    if (m.kind === 'tool' && m.name) {
+      pendingTools.push(`${m.name}${m.state === 'running' ? '…' : ''}`)
+      continue
+    }
+    const body = (m.text ?? m.content ?? '').trim()
+    if (!body) continue
+    flushTools()
+    if (m.role === 'user' || m.kind === 'user') {
+      // Trim verbose studio header wrapper for clean user bubble display
+      const reqIdx = body.indexOf('## 本次任务要求')
+      const cleanUser =
+        reqIdx >= 0
+          ? body
+              .slice(reqIdx + '## 本次任务要求'.length)
+              .split(/\n## /)[0]
+              .trim()
+          : body.slice(0, 500)
+      turns.push({ role: 'user', text: cleanUser || body.slice(0, 300) })
+    } else if (m.role === 'assistant' || m.kind === 'assistant' || m.kind === 'message') {
+      turns.push({ role: 'assistant', text: body })
+    }
+  }
+  flushTools()
+
+  const assistantTurns = turns.filter((t) => t.role === 'assistant')
+  const latestText = assistantTurns[assistantTurns.length - 1]?.text ?? ''
+  if (latestText) {
+    return { ok: true, state: res.data.state ?? null, text: latestText, turns }
+  }
+  const toolSteps = items
+    .filter((m) => m.kind === 'tool' && m.name)
+    .map((m) => `${m.name}${m.state === 'completed' ? ' ✓' : ' …'}`)
+  if (res.data.state === 'working') {
+    const stepSummary =
+      toolSteps.length > 0 ? `\n\n近期操作：${toolSteps.slice(-6).join(' → ')}` : ''
+    return {
+      ok: true,
+      state: 'working',
+      text: `员工正在后台专注执行中，尚未输出最终答复…${stepSummary}`,
+      turns
+    }
+  }
+  return {
+    ok: true,
+    state: res.data.state ?? null,
+    text:
+      toolSteps.length > 0
+        ? `已执行步骤：${toolSteps.slice(-6).join(' → ')}（等待最终总结输出）`
+        : '员工正在思考或尚未输出回复，请稍后刷新查看。',
+    turns
+  }
+}
+
+export type LiveAgentSessionRow = {
+  orcaSessionId: string
+  agent: string
+  state: 'working' | 'blocked' | 'waiting' | 'done' | string
+  worktreeId?: string
+  workspace?: string
+  title?: string
+  lastAssistantMessage?: string | null
+  updatedAt?: number
+}
+
+export async function fetchRunningAgentSessions(): Promise<LiveAgentSessionRow[]> {
+  const res = await runOrcaJson<{ agents?: LiveAgentSessionRow[] }>(['agent', 'list'], 15000)
+  if (!res.ok) {
+    return []
+  }
+  return res.data.agents ?? []
+}
