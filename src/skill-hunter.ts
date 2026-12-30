@@ -1,8 +1,9 @@
-import { cp, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { cp, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { EmployeeRule, EmployeeSeat, SkillCatalogEntry, SkillInstallSpec } from './protocol'
-import { BUNDLED_COMPANY_SKILLS, findBundledSkill } from './templates'
+import type { ProjectScopeMeta, EmployeeRule, EmployeeSeat, SkillCatalogEntry, SkillInstallSpec } from './protocol'
+import { findBundledSkill } from './templates'
 
 const GH_HEADERS = {
   'User-Agent': 'orca-company-studio/3.1',
@@ -76,6 +77,39 @@ export async function writeEmployeeRuleFile(homeDir: string, rule: EmployeeRule)
 export async function removeEmployeeRuleFile(homeDir: string, slug: string): Promise<void> {
   const safe = sanitizeSlug(slug)
   if (safe) await rm(path.join(homeDir, 'rules', `${safe}.md`), { force: true }).catch(() => {})
+}
+
+export async function writeProjectRuleFile(
+  homeDir: string,
+  meta: ProjectScopeMeta,
+  rule: EmployeeRule
+): Promise<string> {
+  const scopeSlug = buildProjectMemorySlug(meta.scopeKey, meta.workspaceName)
+  const slug = sanitizeSlug(rule.slug || rule.title || rule.id) || rule.id
+  const file = await assertLocalPath(homeDir, 'rules', 'projects', scopeSlug, `${slug}.md`)
+  await mkdir(path.dirname(file), { recursive: true })
+  await writeFile(
+    file,
+    `---\ntitle: ${rule.title.replace(/\r?\n/g, ' ')}\ninstalledBy: ${rule.installedBy}\nenabled: ${rule.enabled}\nscopeKey: ${meta.scopeKey}\nproject: ${meta.workspaceName}\n---\n\n${rule.content.trim()}\n`,
+    'utf8'
+  )
+  return file
+}
+
+export async function removeProjectRuleFile(
+  homeDir: string,
+  meta: ProjectScopeMeta,
+  slug: string
+): Promise<void> {
+  const safe = sanitizeSlug(slug)
+  if (!safe) return
+  const scopeSlug = buildProjectMemorySlug(meta.scopeKey, meta.workspaceName)
+  try {
+    const file = await assertLocalPath(homeDir, 'rules', 'projects', scopeSlug, `${safe}.md`)
+    await rm(file, { force: true }).catch(() => {})
+  } catch {
+    // ignore symlink/missing
+  }
 }
 
 /** Read rules written to disk (e.g. by the Steward Agent directly) and merge with stored rules */
@@ -169,6 +203,7 @@ export async function resolveOfficialBotHomeDirById(botId?: string | null): Prom
 }
 
 export function resolveSeatHomeDir(seat: EmployeeSeat, customEmployeesRoot?: string): string {
+  if (seat.bindingKind === 'orca-bot' && seat.botHomePath) return seat.botHomePath
   if (seat.workspacePath) {
     return seat.workspacePath
   }
@@ -243,6 +278,15 @@ export async function migrateEmployeeHomeToOfficialBot(
     return { migratedSkills, migratedRules }
   }
 
+  // Preserve each project's independent file when a studio employee becomes an official Bot.
+  const projects = await assertLocalPath(fromHomeDir, 'memory', 'projects')
+  for (const entry of await readdir(projects, { withFileTypes: true }).catch(() => [])) {
+    if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+    const dest = await assertLocalPath(botHomeDir, 'memory', 'projects', entry.name)
+    await mkdir(path.dirname(dest), { recursive: true })
+    await cp(path.join(projects, entry.name), dest, { force: false })
+  }
+
   // 1. Copy skills into official bot's skills/ + .claude/skills + .agents/skills + .codex/skills
   const oldSkills = await listInstalledSkillsForHome(fromHomeDir)
   for (const slug of oldSkills) {
@@ -283,6 +327,147 @@ export async function migrateEmployeeHomeToOfficialBot(
   }
 
   return { migratedSkills, migratedRules }
+}
+
+export function buildProjectMemorySlug(scopeKey: string, workspaceName?: string | null): string {
+  const name = (workspaceName || 'project').replace(/[^\p{L}\p{N}_-]+/gu, '-').slice(0, 48)
+  return `${name}-${createHash('sha256').update(scopeKey).digest('hex').slice(0, 8)}`
+}
+
+export function resolveProjectMemoryFilePath(homeDir: string, scopeKey: string, workspaceName?: string | null) {
+  return path.join(homeDir, 'memory', 'projects', buildProjectMemorySlug(scopeKey, workspaceName) + '.md')
+}
+
+// Never follow an existing junction/symlink from a project directory into a different project.
+export async function assertLocalPath(root: string, ...parts: string[]) {
+  let current = root
+  for (const part of parts) {
+    current = path.join(current, part)
+    const info = await lstat(current).catch((error) => {
+      if (error.code !== 'ENOENT') throw error
+      return null
+    })
+    if (info?.isSymbolicLink() || (info?.isFile() && info.nlink > 1)) throw new Error('项目隔离拒绝访问链接文件或目录')
+  }
+  return current
+}
+
+async function projectMemoryPath(homeDir: string, meta: ProjectScopeMeta) {
+  const file = resolveProjectMemoryFilePath(homeDir, meta.scopeKey, meta.workspaceName)
+  return assertLocalPath(homeDir, 'memory', 'projects', path.basename(file))
+}
+
+export async function ensureProjectMemoryFile(homeDir: string, seatName: string, meta: ProjectScopeMeta) {
+  const file = await projectMemoryPath(homeDir, meta)
+  await mkdir(path.dirname(file), { recursive: true })
+  const skeleton = [
+    `# ${seatName} · ${meta.workspaceName} 专属记忆`,
+    `<!-- ${meta.workspacePath} · ${meta.scopeKey} -->`,
+    '<!-- 仅本项目可用。项目经验与决策请记录在这里，严禁写入共享 MEMORY.md。 -->', ''
+  ].join('\n')
+  await writeFile(file, skeleton, { encoding: 'utf8', flag: 'wx' }).catch((error) => {
+    if (error.code !== 'EEXIST') throw error
+  })
+  return file
+}
+
+export async function readProjectMemoryForHome(homeDir: string, meta: ProjectScopeMeta) {
+  const filePath = await projectMemoryPath(homeDir, meta)
+  const content = await readFile(filePath, 'utf8').catch((error) => {
+    if (error.code !== 'ENOENT') throw error
+    return ''
+  })
+  const hasContent = Boolean(content.replace(/^#.*$|^<!--.*-->$/gm, '').trim())
+  return { filePath, content, hasContent }
+}
+
+export async function saveProjectMemoryForHome(homeDir: string, meta: ProjectScopeMeta, content: string) {
+  const file = await projectMemoryPath(homeDir, meta)
+  await mkdir(path.dirname(file), { recursive: true })
+  await writeFile(file, content, 'utf8')
+  return file
+}
+
+/** Strict detector for lines in shared MEMORY.md that clearly reference a specific project's path or [projectName] tag. */
+export function detectProjectMemoryLeakLines(
+  globalMemoryMd: string,
+  meta: ProjectScopeMeta
+): string[] {
+  const rawPath = (meta.workspacePath || '').trim()
+  const normForward = rawPath ? rawPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : ''
+  const normBack = rawPath ? rawPath.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase() : ''
+  const name = (meta.workspaceName || '').trim()
+  const nameLower = name.length >= 2 ? name.toLowerCase() : ''
+  if ((!normForward || normForward.length < 4) && !nameLower) return []
+
+  const leaks: string[] = []
+  for (const line of String(globalMemoryMd || '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('<!--')) continue
+    const lower = trimmed.toLowerCase()
+    const hitsPath =
+      (normForward.length >= 4 && lower.includes(normForward)) ||
+      (normBack.length >= 4 && lower.includes(normBack))
+    const hitsTag =
+      Boolean(nameLower) &&
+      (lower.includes(`[${nameLower}]`) || lower.includes(`【${nameLower}】`))
+    if (hitsPath || hitsTag) {
+      leaks.push(line)
+    }
+  }
+  return leaks
+}
+
+export async function moveProjectMemoryLeaks(
+  homeDir: string,
+  seatName: string,
+  meta: ProjectScopeMeta
+): Promise<{
+  movedCount: number
+  globalMemoryMd: string
+  projectMemoryMd: string
+  projectMemoryPath: string
+}> {
+  const globalPath = path.join(homeDir, 'MEMORY.md')
+  let globalContent = ''
+  try {
+    globalContent = await readFile(globalPath, 'utf8')
+  } catch {
+    globalContent = ''
+  }
+  const leaks = detectProjectMemoryLeakLines(globalContent, meta)
+  const projFile = await ensureProjectMemoryFile(homeDir, seatName, meta)
+  const existingProj = await readProjectMemoryForHome(homeDir, meta)
+  if (leaks.length === 0) {
+    return {
+      movedCount: 0,
+      globalMemoryMd: globalContent,
+      projectMemoryMd: existingProj.content,
+      projectMemoryPath: projFile
+    }
+  }
+
+  const leakSet = new Set(leaks)
+  const remainingLines = globalContent.split(/\r?\n/).filter((line) => !leakSet.has(line))
+  const nextGlobal = remainingLines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n'
+
+  const existingTrimmedLines = new Set(
+    existingProj.content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  )
+  const toAppend = leaks.filter((l) => !existingTrimmedLines.has(l.trim()))
+  const nextProject =
+    toAppend.length > 0
+      ? `${existingProj.content.trimEnd()}\n${toAppend.join('\n')}\n`
+      : existingProj.content
+
+  await saveMemoryMdForHome(homeDir, nextGlobal)
+  await saveProjectMemoryForHome(homeDir, meta, nextProject)
+  return {
+    movedCount: leaks.length,
+    globalMemoryMd: nextGlobal,
+    projectMemoryMd: nextProject,
+    projectMemoryPath: projFile
+  }
 }
 
 export async function readMemoryFilesForHome(homeDir: string): Promise<{

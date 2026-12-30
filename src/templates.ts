@@ -1,4 +1,4 @@
-import type { CharacterLook, Department, HandoffPolicy } from './protocol'
+import type { CharacterLook, HandoffPolicy } from './protocol'
 
 export type BundledSkillSpec = {
   slug: string
@@ -10,25 +10,11 @@ export type BundledSkillSpec = {
 
 export type RoleTemplate = {
   roleId: string
-  defaultName: string
   title: string
-  defaultDepartmentId: string
   defaultHandoffPolicy: HandoffPolicy
-  defaultNextRoleId: string | null
-  starterCore: boolean
   look: CharacterLook
-  recommendedSkills: string[]
   soulPurpose: string
 }
-
-export const DEFAULT_DEPARTMENTS: readonly Department[] = [
-  { id: 'product', name: '产品策略部', accent: '#c98a3b', rugTint: '#f7ead6', order: 0 },
-  { id: 'design', name: 'UI 视觉部', accent: '#c7688a', rugTint: '#f8e6ec', order: 1 },
-  { id: 'engineering', name: '研发工程部', accent: '#4d8bc9', rugTint: '#e6f0fa', order: 2 },
-  { id: 'media', name: '新媒体剪辑部', accent: '#8f6ac9', rugTint: '#efe8fa', order: 3 },
-  { id: 'growth', name: '增长运营部', accent: '#d97a48', rugTint: '#f9ece2', order: 4 },
-  { id: 'hr', name: '人事行政部', accent: '#3d9970', rugTint: '#e5f5ec', order: 5 }
-]
 
 export const LOOK_PRESETS: readonly CharacterLook[] = [
   { outfitColor: '#7cb5ec', chairColor: '#74a8dc', hairColor: '#2e2c2f', hairStyle: 'bob', accessory: 'glasses' },
@@ -224,92 +210,57 @@ description: 充当公司虚拟 HR，负责新岗位拆解、技能检索匹配�
 export const ROLE_TEMPLATES: readonly RoleTemplate[] = [
   {
     roleId: 'pm',
-    defaultName: '林产品',
     title: '资深产品经理',
-    defaultDepartmentId: 'product',
     defaultHandoffPolicy: 'report_to_boss',
-    defaultNextRoleId: 'ui',
-    starterCore: true,
     look: LOOK_PRESETS[0],
-    recommendedSkills: ['prd-authoring', 'codebase-business-audit'],
     soulPurpose:
       '你是公司的资深产品经理，既懂用户需求又读得懂代码业务逻辑。接到老板目标后先盘点现状代码，输出清晰 PRD 与验收标准，并明确给 UI 和研发的交付清单。'
   },
   {
     roleId: 'ui',
-    defaultName: '苏视觉',
     title: '主视觉 UI 设计师',
-    defaultDepartmentId: 'design',
     defaultHandoffPolicy: 'auto_handoff',
-    defaultNextRoleId: 'dev',
-    starterCore: true,
     look: LOOK_PRESETS[1],
-    recommendedSkills: ['ui-design-system', 'interactive-prototype'],
     soulPurpose:
       '你是公司的主视觉 UI 设计师，擅长温暖高级的现代界面设计。你会深入理解产品 PRD，产出高审美视觉方案、设计令牌与交互原型，并清晰交接给研发落地。'
   },
   {
     roleId: 'dev',
-    defaultName: '陈架构',
     title: '首席全栈程序员',
-    defaultDepartmentId: 'engineering',
     defaultHandoffPolicy: 'auto_handoff',
-    defaultNextRoleId: 'qa',
-    starterCore: true,
     look: LOOK_PRESETS[2],
-    recommendedSkills: ['fullstack-architecture', 'code-review-rigor', 'codebase-business-audit'],
     soulPurpose:
       '你是公司极其厉害的首席全栈程序员。你完整理解产品需求与 UI 规范，编写高内聚、零类型错误、可维护的高质量代码，交付前完成构建与自测验证。'
   },
   {
     roleId: 'qa',
-    defaultName: '周质量',
     title: 'QA 验收专家',
-    defaultDepartmentId: 'engineering',
     defaultHandoffPolicy: 'report_to_boss',
-    defaultNextRoleId: 'video',
-    starterCore: true,
     look: LOOK_PRESETS[5],
-    recommendedSkills: ['qa-acceptance-plan', 'code-review-rigor'],
     soulPurpose:
       '你是公司的 QA 验收专家，严格对照 PRD 检查研发交付的每一处功能与边界异常，给出验收报告或清晰可复现的返工建议。'
   },
   {
     roleId: 'video',
-    defaultName: '陆剪辑',
     title: '短视频剪辑与发布',
-    defaultDepartmentId: 'media',
     defaultHandoffPolicy: 'report_to_boss',
-    defaultNextRoleId: null,
-    starterCore: true,
     look: LOOK_PRESETS[3],
-    recommendedSkills: ['short-video-script', 'ffmpeg-video-editing'],
     soulPurpose:
       '你是公司的新媒体短视频剪辑与发布负责人。根据产品新功能与视觉素材产出爆款分镜脚本、字幕剪辑成片与多平台发布文案，成片完成后向老板汇报审核。'
   },
   {
     roleId: 'hr',
-    defaultName: '安人事',
     title: '人事与技能猎手',
-    defaultDepartmentId: 'hr',
     defaultHandoffPolicy: 'report_to_boss',
-    defaultNextRoleId: null,
-    starterCore: true,
     look: LOOK_PRESETS[4],
-    recommendedSkills: ['hr-skill-hunter'],
     soulPurpose:
       '你是公司的虚拟 HR 总监。负责按老板需求设计新岗位、招募 AI 员工、推荐模型配置、搜寻并安装最合适的 Skills。'
   },
   {
     roleId: 'growth',
-    defaultName: '小橙运营',
     title: '社媒与增长运营',
-    defaultDepartmentId: 'growth',
     defaultHandoffPolicy: 'cc_and_handoff',
-    defaultNextRoleId: 'video',
-    starterCore: false,
     look: LOOK_PRESETS[6],
-    recommendedSkills: ['growth-content-ops', 'short-video-script'],
     soulPurpose:
       '你是公司的社媒与增长运营，负责热点选题、小红书/抖音/公众号分发文案、评论区互动与内容转化复盘。'
   }

@@ -242,10 +242,10 @@ export async function fetchOfficialBots(worktrees?: readonly WorktreePsEntry[]):
   }
   const wtList = worktrees ?? []
   const bots: OfficialBotInfo[] = (res.data.bots ?? []).map((b) => {
-    const matchedWt =
-      wtList.find((w) => w.botHome && w.bot === b.name) ??
-      wtList.find((w) => w.bot === b.name) ??
-      wtList.find((w) => w.displayName === b.name && (w.worktreeId?.startsWith('folder:') || w.addressWorktree.startsWith('folder:')))
+    const matchedWt = wtList.find((w) =>
+      (w.bot === b.name || (w.botHome && w.displayName === b.name)) &&
+      (w.addressWorktree.startsWith('folder:') || w.worktreeId?.startsWith('folder:'))
+    )
     return {
       id: b.id,
       name: b.name,
@@ -255,7 +255,7 @@ export async function fetchOfficialBots(worktrees?: readonly WorktreePsEntry[]):
       chatCount: b.chats?.count ?? 0,
       hasHome: Boolean(b.chats?.home),
       homePath: matchedWt?.path ?? null,
-      workspaceId: matchedWt?.worktreeId ?? null
+      workspaceId: matchedWt?.addressWorktree.startsWith('folder:') ? matchedWt.addressWorktree : matchedWt?.worktreeId ?? null
     }
   })
   return { bots, warning: null }
@@ -347,11 +347,61 @@ export async function setOfficialBotModel(input: {
   return { ok: true, detail: '已同步更新正式版 Orca Bot 的 Agent 与模型配置。' }
 }
 
-export async function dispatchToOfficialBot(input: {
+export async function fetchOfficialBotChatBySessionId(botName: string, sessionId: string) {
+  const uuid = normalizeSessionUuid(sessionId)
+  if (!uuid) return undefined
+  return (await fetchOfficialBotChats(botName)).find((chat) =>
+    !chat.home && normalizeSessionUuid(chat.id) === uuid)
+}
+
+export async function dispatchToOfficialBotScoped(input: {
   botName: string
+  botFolderWorkspaceId: string | null
+  existingSessionId?: string | null
   subject: string
   body: string
   newChat?: boolean
+  agent?: string | null
+  model?: string | null
+  effort?: string | null
+  launchFn?: typeof launchStudioChatViaCli
+  sendFn?: typeof sendToExistingSession
+}): Promise<{ delivered: boolean; detail: string; sessionId?: string | null; createdNew?: boolean }> {
+  const { botName, botFolderWorkspaceId, launchFn = launchStudioChatViaCli, sendFn = sendToExistingSession } = input
+  if (!botFolderWorkspaceId || !/^folder:\S+$/.test(botFolderWorkspaceId)) {
+    return { delivered: false, detail: `未定位到官方 Bot「${botName}」的专属文件夹工作区，已按项目隔离红线拒绝回退到共享主聊天，请先点击刷新同步官方 Bot。` }
+  }
+  const trimmedBody = input.body.trimStart()
+  const text =
+    trimmedBody.startsWith('[') || !input.subject.trim()
+      ? input.body
+      : `【${input.subject.trim()}】\n\n${input.body}`
+  const handle = toOrcaSessionHandle(input.existingSessionId)
+  if (normalizeSessionUuid(handle) === 'home') return { delivered: false, detail: '项目派活禁止使用 Home' }
+  if (handle && !input.newChat) {
+    let result = await sendFn(handle, text)
+    if (!result.delivered) {
+      await runOrcaJson(['bot', 'chats', 'open', normalizeSessionUuid(handle)!, '--bot', botName])
+      result = await sendFn(handle, text)
+    }
+    if (result.delivered) {
+      return { delivered: true, sessionId: handle, createdNew: false, detail: `已发送到官方 Bot「${botName}」在本项目的专属对话` }
+    }
+  }
+  const launch = await launchFn({
+    worktreeSelector: botFolderWorkspaceId, agent: input.agent || 'antigravity',
+    model: input.model, effort: input.effort, prompt: text, focus: false
+  })
+  const sessionId = toOrcaSessionHandle(launch.sessionId)
+  if (!launch.delivered || !sessionId) return { delivered: false, detail: launch.delivered ? '未获得项目专属会话 ID' : launch.detail }
+  return { delivered: true, sessionId, createdNew: true, detail: `已为官方 Bot「${botName}」新建项目专属对话` }
+}
+
+/** 仅供 studio.proposeOfficialBots 发起创建提议。严禁发送任何项目任务。 */
+export async function dispatchToOfficialBotHomeChat(input: {
+  botName: string
+  subject: string
+  body: string
   worktreeId?: string | null
   agent?: string | null
 }): Promise<{ delivered: boolean; detail: string; sessionId?: string | null }> {
@@ -359,27 +409,8 @@ export async function dispatchToOfficialBot(input: {
     ? `【${input.subject.trim()}】\n\n${input.body}`
     : input.body
 
-  // If newChat requested and we know the bot's folder worktree, start a fresh chat inside the bot home
-  if (input.newChat && input.worktreeId) {
-    const launchRes = await launchStudioChatViaCli({
-      worktreeSelector: input.worktreeId,
-      agent: input.agent || 'antigravity',
-      prompt: fullText,
-      focus: false
-    })
-    if (launchRes.delivered) {
-      return {
-        delivered: true,
-        sessionId: launchRes.sessionId ?? null,
-        detail: `已为左侧官方 Bot「${input.botName}」开启新会话并开始处理…`
-      }
-    }
-  }
-
-  // Primary official path: send directly to the official Bot's Home Chat via `orca agent send`
-  // (works from plugin workers without ORCA_TERMINAL_HANDLE and delivers as owner's direct message!)
   const chats = await fetchOfficialBotChats(input.botName)
-  const targetChat = chats.find((c) => c.home && !c.closed) ?? chats.find((c) => c.home) ?? chats[0]
+  const targetChat = chats.find((c) => c.home && !c.closed) ?? chats.find((c) => c.home)
 
   if (targetChat?.id) {
     const handle = toOrcaSessionHandle(targetChat.id) ?? `orca_session_id:${targetChat.id}`
@@ -427,10 +458,12 @@ export async function dispatchToOfficialBot(input: {
 }
 
 export async function openOfficialBotChat(
-  botName: string
+  botName: string,
+  targetSessionId?: string | null
 ): Promise<{ opened: boolean; message: string }> {
-  const chats = await fetchOfficialBotChats(botName)
-  const target = chats.find((c) => c.home && !c.closed) ?? chats[0]
+  const target = targetSessionId == null
+    ? (await fetchOfficialBotChats(botName)).find((c) => c.home)?.id
+    : normalizeSessionUuid(targetSessionId)
   if (!target) {
     return {
       opened: false,
@@ -441,7 +474,7 @@ export async function openOfficialBotChat(
     'bot',
     'chats',
     'open',
-    target.id,
+    target,
     '--bot',
     botName,
     '--focus'
@@ -449,7 +482,7 @@ export async function openOfficialBotChat(
   if (!openRes.ok) {
     return { opened: false, message: `打开官方 Bot 对话窗失败：${openRes.error}` }
   }
-  return { opened: true, message: `已切换到左侧官方 Bot「${botName}」的主聊天。` }
+  return { opened: true, message: `已打开官方 Bot「${botName}」的${targetSessionId ? '项目专属对话' : '主聊天'}。` }
 }
 
 export function normalizeSessionUuid(raw: string | null | undefined): string | null {
@@ -460,7 +493,7 @@ export function normalizeSessionUuid(raw: string | null | undefined): string | n
   if (s.startsWith('structured-agent-session-')) s = s.slice('structured-agent-session-'.length)
   const colonIdx = s.indexOf(':')
   if (colonIdx > 0) s = s.slice(0, colonIdx)
-  return s.trim() || null
+  return s.trim().toLowerCase() || null
 }
 
 export function toOrcaSessionHandle(raw: string | null | undefined): string | null {
@@ -508,6 +541,9 @@ export async function launchStudioChatViaCli(input: {
   if (!res.ok) {
     return { delivered: false, detail: res.error }
   }
+  if (res.data.outcome?.kind && res.data.outcome.kind !== 'structured') {
+    return { delivered: false, detail: '未能启动独立 Chat，请检查员工的聊天引擎配置' }
+  }
   const rawHandle = res.data.outcome?.sessionId ?? res.data.outcome?.handle ?? null
   const handle = toOrcaSessionHandle(rawHandle) ?? rawHandle
   return {
@@ -534,16 +570,14 @@ export type SessionChatTurn = {
   text: string
 }
 
-type SessionOutputItem = { kind?: string; role?: string; name?: string; state?: string; text?: string; content?: string }
-
 export async function readAgentSessionOutput(
   sessionId: string
 ): Promise<{ ok: boolean; state: string | null; text: string; turns: SessionChatTurn[] }> {
   const handle = toOrcaSessionHandle(sessionId) ?? sessionId
   const res = await runOrcaJson<{
     state?: string | null
-    entries?: SessionOutputItem[]
-    messages?: SessionOutputItem[]
+    entries?: { kind?: string; role?: string; name?: string; state?: string; text?: string; content?: string }[]
+    messages?: { kind?: string; role?: string; name?: string; state?: string; text?: string; content?: string }[]
   }>(['agent', 'read', handle, '--limit', '16'], 15000)
   if (!res.ok) {
     return { ok: false, state: null, text: `读取对话失败：${res.error}`, turns: [] }

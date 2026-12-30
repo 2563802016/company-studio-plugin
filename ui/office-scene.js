@@ -940,8 +940,9 @@ export class IsometricOfficeController {
     tick()
   }
 
-  update(departments, liveSeats, selectedSeatId) {
+  update(departments, liveSeats, selectedSeatId, activeHandoffs = []) {
     this.selectedSeatId = selectedSeatId
+    const handoffs = Array.isArray(activeHandoffs) ? activeHandoffs : []
 
     const worldSig = JSON.stringify(
       departments.map((d) => [d.id, d.name, d.accent, d.rugTint, d.order, d.capacity ?? 2])
@@ -949,12 +950,11 @@ export class IsometricOfficeController {
     const dynSig = JSON.stringify([
       worldSig,
       selectedSeatId,
+      handoffs.map((h) => [h.fromSeatId, h.toSeatId, h.policy || '']),
       liveSeats.map((ls) => [
         ls.seat.id,
         ls.seat.departmentId,
         ls.seat.seatIndex,
-        ls.seat.nextSeatId ?? '',
-        ls.seat.handoffPolicy,
         ls.seat.look.outfitColor,
         ls.seat.look.chairColor,
         ls.seat.look.hairStyle,
@@ -1041,11 +1041,10 @@ export class IsometricOfficeController {
       this.roomAnchors.push({ dept: cub.dept, capacity: cub.capacity, occupied, worldPos: cub.labelPos })
     })
 
-    // Overhead luminous workflow routes (rendered razor-sharp above bubbles in SVG + subtle 3D courier curve)
-    for (const ls of liveSeats) {
-      if (!ls.seat.nextSeatId) continue
-      const a = seatPosById.get(ls.seat.id)
-      const b = seatPosById.get(ls.seat.nextSeatId)
+    // Overhead luminous workflow arcs: ONLY display active live handoffs (never cluttered static lines!)
+    for (const ho of handoffs) {
+      const a = seatPosById.get(ho.fromSeatId)
+      const b = seatPosById.get(ho.toSeatId)
       if (!a || !b) continue
 
       const p1 = new THREE.Vector3(a.x, 2.52, a.z - 0.35)
@@ -1054,20 +1053,18 @@ export class IsometricOfficeController {
       const mid = p1.clone().add(p2).multiplyScalar(0.5)
       mid.y = Math.min(5.2, 4.1 + dist * 0.12)
       const curve = new THREE.QuadraticBezierCurve3(p1, mid, p2)
-      const col = POLICY_COLORS[ls.seat.handoffPolicy] ?? 0x18a96b
-      const isOutgoingSelected = ls.seat.id === selectedSeatId
-      const isRelated = isOutgoingSelected || ls.seat.nextSeatId === selectedSeatId
+      const col = POLICY_COLORS[ho.policy] ?? 0x18a96b
 
       this.routeCurves.push(curve)
       this.routeAnchors.push({
-        fromId: ls.seat.id,
-        toId: ls.seat.nextSeatId,
+        fromId: ho.fromSeatId,
+        toId: ho.toSeatId,
         fromName: a.name,
         toName: b.name,
-        policy: ls.seat.handoffPolicy,
+        policy: ho.policy || 'auto_handoff',
         colorHex: '#' + col.toString(16).padStart(6, '0'),
-        isOutgoingSelected,
-        isRelated,
+        isOutgoingSelected: true,
+        isRelated: true,
         fromWorld: p1,
         toWorld: p2
       })

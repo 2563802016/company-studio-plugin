@@ -1,7 +1,10 @@
 ﻿import { IsometricOfficeController } from './office-scene.js'
 import {
+  computeHandoffToggleState,
   esc,
+  extractMentionedSeatIds,
   LOOK_SWATCHES,
+  MEETING_DEFAULT_LIMIT,
   renderAnswerModal,
   renderBottomWorkspace,
   renderCommandDock,
@@ -9,32 +12,61 @@ import {
   renderCubiclesDrawer,
   renderDockLiveFeedback,
   renderEmptyDeskMenu,
+  renderHandoffToggleMarkup,
   renderHrLiveFeedback,
   renderHrPage,
+  renderMeetingFeedMarkup,
+  renderMeetingWorkingMarkup,
   renderMemoryModal,
   renderProjectMenu,
   renderRulesModal,
   renderSettingsDrawer,
   renderSidebarQuickRouting,
   renderVoiceControlMarkup,
-  renderWorkflowPage
+  renderWorkflowPage,
+  ROLE_PRESETS
 } from './office-views.js'
 
 const MODE = document.body.dataset.mode === 'sidebar' ? 'sidebar' : 'hall'
 const rootEl = document.getElementById('app')
 
 let snapshot = null
+let boundScopeKey = null
+let documentScopeHint = null
+let lastCompanyRevision = 0
+let sidebarFollowWorkspace = MODE === 'sidebar'
+let scopeEpoch = 0
+let focusSequence = 0
+const staleScope = new DOMException('已切换隔离项目', 'AbortError')
+window.addEventListener('unhandledrejection', (event) => {
+  if (event.reason === staleScope) event.preventDefault()
+})
 let sceneCtrl = null
 let sceneMountId = null
 let dragSeatId = null
 let lastStructureSig = ''
+let lastMeetingFeedSig = ''
 let pendingFullRender = false
+
+function computeMeetingFeedSig(snap) {
+  if (!snap) return ''
+  return JSON.stringify({
+    unread: snap.meetingUnreadCount || 0,
+    feed: (snap.state.meetingFeed || []).map((m) => [
+      m.id,
+      m.createdAt,
+      m.unread ? 1 : 0,
+      m.decisionState || '',
+      (m.content || '').length
+    ])
+  })
+}
 
 function computeStructureSig(snap) {
   if (!snap) return ''
   return JSON.stringify({
     name: snap.state.companyName,
-    proj: snap.state.activeProjectId ?? '',
+    proj: snap.scopeKey, revision: snap.companyRevision,
     depts: snap.state.departments.map((d) => [d.id, d.name, d.capacity ?? 2, d.order, d.locked ? 1 : 0]),
     seats: snap.liveSeats.map((ls) => [
       ls.seat.id,
@@ -45,7 +77,7 @@ function computeStructureSig(snap) {
       ls.seat.agent,
       ls.seat.model ?? '',
       ls.seat.effort ?? '',
-      ls.seat.projectId ?? '',
+      ls.busyInOtherScopes || [],
       ls.seat.handoffPolicy,
       ls.seat.nextSeatId ?? '',
       ls.seat.bindingKind,
@@ -65,7 +97,9 @@ function isUserInteractingWithForm() {
     ui.voice.status !== 'idle' ||
     ui.dockAttachments.length > 0 ||
     ui.hrAttachments.length > 0 ||
-    ui.followupAttachments.length > 0
+    ui.followupAttachments.length > 0 ||
+    ui.meetingAttachments.length > 0 ||
+    Boolean(ui.meetingQuote)
   ) {
     return true
   }
@@ -75,7 +109,7 @@ function isUserInteractingWithForm() {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
 }
 
-const ui = {
+const createUiState = () => ({
   tab: 'office',
   selectedSeatId: null,
   banner: null,
@@ -92,12 +126,28 @@ const ui = {
   proposingBots: false,
   memoryLoading: false,
   memoryData: null,
+  memoryTab: 'project',
+  memoryProjectDraft: '',
   memoryDraft: '',
   taskDraft: '',
+  dockHandoffOverride: null,
   followupDraft: '',
   dockAttachments: [],
   hrAttachments: [],
   followupAttachments: [],
+  meetingDraft: '',
+  meetingHandoffOverride: null,
+  meetingHandoffTargetKey: '',
+  meetingFilter: 'all',
+  meetingEmployeeFilter: '',
+  meetingSearch: '',
+  meetingQuote: null,
+  meetingNewSession: false,
+  meetingAttachments: [],
+  expandedFeedIds: new Set(),
+  meetingVisibleLimit: MEETING_DEFAULT_LIMIT,
+  meetingPinnedBottom: true,
+  meetingSavedScrollTop: 0,
   voice: {
     status: 'idle', // 'idle' | 'recording' | 'transcribing'
     targetKey: null,
@@ -124,6 +174,8 @@ const ui = {
   answerText: '',
   answerTurns: [],
   ruleDraft: '',
+  ruleScopeDraft: 'project',
+  confirmResetSessions: false,
   stewardTargetId: '',
   ghQuery: '',
   ghSearching: false,
@@ -150,7 +202,8 @@ const ui = {
   hireLookIdx: 7,
   hirePurpose: '',
   hireSkills: []
-}
+})
+const ui = createUiState()
 
 const DEPT_PALETTES = [
   { accent: '#5b8cc9', rugTint: '#ebf2fa' },
@@ -160,8 +213,63 @@ const DEPT_PALETTES = [
   { accent: '#d6993e', rugTint: '#faf3e4' }
 ]
 
-async function req(name, input) {
-  return window.orca.plugin.request(name, input)
+async function req(name, input = {}) {
+  const epoch = scopeEpoch
+  const args = { scopeKey: boundScopeKey, ...input }
+  const result = await window.orca.plugin.request(name, args)
+  const snap = result?.snapshot || (result?.state && result?.liveSeats ? result : null)
+  if (epoch !== scopeEpoch || (snap && boundScopeKey && snap.scopeKey !== boundScopeKey)) {
+    if (name === 'studio.voiceStart' && result.ok) {
+      void req('studio.voiceStop', { scopeKey: args.scopeKey, recordingId: result.recordingId, cancel: true }).catch(() => {})
+    }
+    throw staleScope
+  }
+  if (snap) lastCompanyRevision = Math.max(lastCompanyRevision, snap.companyRevision)
+  return result
+}
+
+async function switchLocalScope(scopeKey) {
+  if (!scopeKey || scopeKey === boundScopeKey || MODE !== 'sidebar') return
+  closeSuggestMenu()
+  stopVoiceTimer()
+  void cancelVoiceRecording()
+  Object.assign(ui, createUiState())
+  dragSeatId = null
+  destroyScene()
+  snapshot = null
+  boundScopeKey = scopeKey
+  const epoch = ++scopeEpoch
+  rootEl.textContent = '正在加载独立工作区…'
+  try {
+    snapshot = await req('studio.snapshot')
+    syncDefaults(snapshot)
+    renderDynamic()
+    void loadSkills('')
+  } catch (err) {
+    if (epoch !== scopeEpoch) return
+    boundScopeKey = null
+    rootEl.textContent = '加载工作区失败，请重新打开侧边栏。'
+  }
+}
+
+async function followFocus(workspaceId) {
+  if (!sidebarFollowWorkspace) return
+  const seq = ++focusSequence
+  const meta = await req('studio.resolveScope', { scopeKey: null, followFocusedWorkspace: true })
+  if (!sidebarFollowWorkspace || seq !== focusSequence || !meta.workspaceId) return
+  if (workspaceId && workspaceId !== meta.workspaceId) return
+  await switchLocalScope(meta.scopeKey)
+}
+
+async function refreshCurrentScopeQuietly() {
+  const snap = await req('studio.snapshot')
+  if (snap.scopeKey !== boundScopeKey) return
+  snapshot = snap
+  syncDefaults(snap)
+  if (isUserInteractingWithForm() || ui.activeModal || ui.activeDrawer) {
+    pendingFullRender = true
+    applySurgicalLiveUpdate()
+  } else renderDynamic()
 }
 
 function setBanner(msg, isError = false) {
@@ -176,6 +284,40 @@ function pickDefaultModelForAgent(catalog, agentId) {
   return { model: mod.id, effort: mod.defaultEffort || mod.efforts?.[0]?.value || '' }
 }
 
+function selectSeat(seatId) {
+  if (ui.selectedSeatId === seatId) return
+  ui.selectedSeatId = seatId
+  ui.dockHandoffOverride = null
+  ui.meetingHandoffOverride = null
+  if (seatId === null) {
+    ui.meetingVisibleLimit = MEETING_DEFAULT_LIMIT
+    ui.meetingPinnedBottom = true
+  }
+}
+
+function scrollMeetingFeedToBottom(smooth = false) {
+  const feedEl = document.getElementById('slot-meeting-feed')
+  if (!feedEl) return
+  ui.meetingPinnedBottom = true
+  const pill = document.getElementById('btn-meeting-scroll-bottom')
+  if (pill) {
+    pill.style.display = 'none'
+    pill.textContent = '↓ 回到最新'
+  }
+  const snapNow = () => {
+    const el = document.getElementById('slot-meeting-feed')
+    if (!el || !ui.meetingPinnedBottom) return
+    if (smooth) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+    else el.scrollTop = el.scrollHeight
+    ui.meetingSavedScrollTop = el.scrollTop
+  }
+  snapNow()
+  requestAnimationFrame(() => {
+    snapNow()
+    requestAnimationFrame(snapNow)
+  })
+}
+
 function syncDefaults(snap) {
   const defAgent =
     snap.agentCatalog.find((a) => a.isDefault)?.id ?? snap.agentCatalog[0]?.id ?? 'antigravity'
@@ -186,10 +328,7 @@ function syncDefaults(snap) {
     ui.hireEffort = d.effort
   }
   if (ui.selectedSeatId && !snap.liveSeats.some((s) => s.seat.id === ui.selectedSeatId)) {
-    ui.selectedSeatId = null
-  }
-  if (!ui.selectedSeatId && snap.liveSeats.length > 0) {
-    ui.selectedSeatId = snap.liveSeats[0].seat.id
+    selectSeat(null)
   }
   if (!ui.equipSeatId && snap.liveSeats.length > 0) {
     ui.equipSeatId = snap.liveSeats[0].seat.id
@@ -230,29 +369,35 @@ function destroyScene() {
 }
 
 async function openMemoryModalFor(seatId) {
-  ui.selectedSeatId = seatId
+  selectSeat(seatId)
   ui.activeModal = 'memory'
   ui.activeDrawer = null
   ui.emptyDeskMenu = null
   ui.projectMenuOpen = false
   ui.memoryLoading = true
   ui.memoryData = null
+  ui.memoryTab = 'project'
+  ui.memoryProjectDraft = ''
   ui.memoryDraft = ''
+  const epoch = scopeEpoch
   renderDynamic()
   try {
     const data = await req('studio.readEmployeeMemory', { seatId })
+    if (ui.selectedSeatId !== seatId || ui.activeModal !== 'memory') return
     ui.memoryData = data
+    ui.memoryProjectDraft = data?.projectMemoryMd || ''
     ui.memoryDraft = data?.memoryMd || ''
   } catch (err) {
-    setBanner(`读取记忆失败：${err instanceof Error ? err.message : String(err)}`, true)
+    if (epoch === scopeEpoch) setBanner(`读取记忆失败：${err instanceof Error ? err.message : String(err)}`, true)
   } finally {
+    if (epoch !== scopeEpoch || ui.selectedSeatId !== seatId) return
     ui.memoryLoading = false
     renderDynamic()
   }
 }
 
 async function openAnswerModalFor(seatId) {
-  ui.selectedSeatId = seatId
+  selectSeat(seatId)
   ui.answerSeatId = seatId
   ui.activeModal = 'answer'
   ui.activeDrawer = null
@@ -263,17 +408,20 @@ async function openAnswerModalFor(seatId) {
   ui.answerTurns = []
   renderDynamic()
 
+  const epoch = scopeEpoch
   try {
     const [outRes, nextSnap] = await Promise.all([
       req('studio.readEmployeeOutput', { seatId }).catch(() => null),
       req('studio.markReplyRead', { seatId }).catch(() => null)
     ])
+    if (epoch !== scopeEpoch || ui.answerSeatId !== seatId) return
     if (nextSnap) snapshot = nextSnap
     const ls = snapshot?.liveSeats.find((s) => s.seat.id === seatId)
     ui.answerText =
       outRes?.ok && outRes.text ? outRes.text : ls?.lastOutputFull || ls?.lastOutputPreview || ''
     ui.answerTurns = Array.isArray(outRes?.turns) ? outRes.turns : []
   } finally {
+    if (epoch !== scopeEpoch || ui.answerSeatId !== seatId) return
     ui.answerLoading = false
     renderDynamic()
     const scrollEl = document.getElementById('answer-modal-scroll')
@@ -288,12 +436,12 @@ function mountOrUpdateScene(containerId, compact) {
     destroyScene()
     sceneCtrl = new IsometricOfficeController(vp, {
       onSelectSeat: (seatId, opts) => {
-        ui.selectedSeatId = seatId
+        selectSeat(seatId)
         ui.editingPurpose = false
         ui.emptyDeskMenu = null
         ui.projectMenuOpen = false
         const ls = snapshot?.liveSeats.find((s) => s.seat.id === seatId)
-        if (opts?.openAnswerIfReady && ls && (ls.liveStatus === 'replied' || ls.lastOutputFull)) {
+        if (opts?.openAnswerIfReady && ls && ls.liveStatus === 'replied') {
           void openAnswerModalFor(seatId)
           return
         }
@@ -314,18 +462,14 @@ function mountOrUpdateScene(containerId, compact) {
     })
     sceneMountId = containerId
   }
-  sceneCtrl.update(snapshot.state.departments, snapshot.liveSeats, ui.selectedSeatId)
+  sceneCtrl.update(snapshot.state.departments, snapshot.liveSeats, ui.selectedSeatId, snapshot.activeHandoffs || [])
   if (compact && sceneCtrl.camState.targetZoom === 1) {
     sceneCtrl.camState.targetZoom = 0.86
   }
 }
 
 function getActiveProjectLabel(snap) {
-  if (snap.state.activeProjectId) {
-    const found = snap.projects.find((p) => p.id === snap.state.activeProjectId)
-    if (found) return found.name
-  }
-  return snap.activeWorkspaceName || snap.projects[0]?.name || '当前项目'
+  return snap.activeScope.workspaceName
 }
 
 function getStageStatusText(snap) {
@@ -340,19 +484,34 @@ function getStageStatusText(snap) {
   return parts.join(' · ')
 }
 
+function renderOtherScopesBadgeHtml(snap) {
+  const others = (snap?.scopes || []).filter((s) => s.scopeKey !== snap.scopeKey && !s.pathMissing)
+  const otherUnread = others.reduce((sum, s) => sum + (s.unreadCount || 0), 0)
+  const otherWorking = others.reduce((sum, s) => sum + (s.workingCount || 0), 0)
+  if (otherUnread > 0) {
+    return `<span class="scope-other-badge unread" title="其他隔离项目共有 ${otherUnread} 条待处理汇报">他项 ${otherUnread}</span>`
+  }
+  if (otherWorking > 0) {
+    return `<span class="scope-other-badge working" title="其他隔离项目共有 ${otherWorking} 位员工正在忙碌">他项 ${otherWorking}忙</span>`
+  }
+  return ''
+}
+
 function renderTopBar(snap) {
   const projLabel = getActiveProjectLabel(snap)
+  const otherBadge = renderOtherScopesBadgeHtml(snap)
   if (MODE === 'sidebar') {
     return `
       <div class="topbar">
         <div class="topbar-left">
           <div class="project-wrap">
-            <button type="button" class="project-pill" id="btn-project-switcher">
-              <span class="project-dot"></span>
+            <button type="button" class="project-pill scope-lock-badge" title="项目隔离锁定：${esc(snap.activeScope.workspacePath)}" id="btn-project-switcher">
+              <span aria-hidden="true">🔒</span>
               <span class="truncate" style="max-width:110px;">${esc(projLabel)}</span>
+              <span id="scope-other-badge-wrap">${otherBadge}</span>
               <span class="project-caret">▾</span>
             </button>
-            ${ui.projectMenuOpen ? renderProjectMenu(snap) : ''}
+            ${ui.projectMenuOpen ? renderProjectMenu(snap, MODE, sidebarFollowWorkspace, ui.confirmResetSessions) : ''}
           </div>
         </div>
         <div class="topbar-right">
@@ -371,12 +530,13 @@ function renderTopBar(snap) {
         <div class="brand-name">${esc(snap.state.companyName)}</div>
         <div class="divider-v"></div>
         <div class="project-wrap">
-          <button type="button" class="project-pill" id="btn-project-switcher">
-            <span class="project-dot"></span>
+          <button type="button" class="project-pill scope-lock-badge" title="项目隔离锁定：${esc(snap.activeScope.workspacePath)}" id="btn-project-switcher">
+            <span aria-hidden="true">🔒</span>
             <span>${esc(projLabel)}</span>
+            <span id="scope-other-badge-wrap">${otherBadge}</span>
             <span class="project-caret">▾</span>
           </button>
-          ${ui.projectMenuOpen ? renderProjectMenu(snap) : ''}
+          ${ui.projectMenuOpen ? renderProjectMenu(snap, MODE, sidebarFollowWorkspace, ui.confirmResetSessions) : ''}
         </div>
       </div>
 
@@ -484,10 +644,11 @@ function applySurgicalLiveUpdate() {
   if (!snapshot) return
   const compact = MODE === 'sidebar'
   const snap = snapshot
-  const selected =
-    snap.liveSeats.find((s) => s.seat.id === ui.selectedSeatId) ?? snap.liveSeats[0] ?? null
+  const selected = snap.liveSeats.find((s) => s.seat.id === ui.selectedSeatId) ?? null
 
-  // 1. Update top-left stage status chip in place
+  // 1. Update top-left stage status chip & cross-project numeric badge in place
+  const otherBadgeWrap = document.getElementById('scope-other-badge-wrap')
+  if (otherBadgeWrap) otherBadgeWrap.innerHTML = renderOtherScopesBadgeHtml(snap)
   const chipSlot = document.getElementById('slot-stage-chip')
   if (chipSlot) {
     const hasBusy = snap.liveSeats.some((s) => s.liveStatus === 'working')
@@ -496,7 +657,7 @@ function applySurgicalLiveUpdate() {
 
   // 2. Update 2.5D scene (fast path skips 3D rebuild when only status text changed)
   if ((compact || ui.tab === 'office') && sceneCtrl) {
-    sceneCtrl.update(snap.state.departments, snap.liveSeats, ui.selectedSeatId)
+    sceneCtrl.update(snap.state.departments, snap.liveSeats, ui.selectedSeatId, snap.activeHandoffs || [])
   }
 
   // 3. Update dock live working / reply strip ONLY (never touches inputs/selects!)
@@ -509,6 +670,48 @@ function applySurgicalLiveUpdate() {
   const hrLive = document.getElementById('slot-hr-live')
   if (hrLive) {
     hrLive.innerHTML = renderHrLiveFeedback(snap)
+  }
+
+  // 4.5. Update Meeting Hall live working strip, feed (preserving scroll), and unread badges in place
+  const badgeEl = document.getElementById('meeting-pill-badge')
+  if (badgeEl) {
+    const unread = snap.meetingUnreadCount || 0
+    badgeEl.textContent = String(unread)
+    badgeEl.style.display = unread > 0 ? '' : 'none'
+  }
+  const kpiUnreadEl = document.getElementById('meeting-kpi-unread')
+  if (kpiUnreadEl) {
+    const unread = snap.meetingUnreadCount || 0
+    kpiUnreadEl.textContent = `${unread} 待处理`
+    kpiUnreadEl.classList.toggle('kpi-unread', unread > 0)
+  }
+  const meetingWorking = document.getElementById('slot-meeting-working')
+  if (meetingWorking) {
+    meetingWorking.innerHTML = renderMeetingWorkingMarkup(snap, compact)
+  }
+  const meetingFeedEl = document.getElementById('slot-meeting-feed')
+  const nextFeedSig = computeMeetingFeedSig(snap)
+  if (meetingFeedEl && nextFeedSig !== lastMeetingFeedSig) {
+    const prevCount = meetingFeedEl.querySelectorAll('[data-meeting-message]').length
+    const wasNearBottom =
+      ui.meetingPinnedBottom ||
+      meetingFeedEl.scrollHeight - meetingFeedEl.scrollTop - meetingFeedEl.clientHeight < 48
+    const savedScrollTop = meetingFeedEl.scrollTop
+    meetingFeedEl.innerHTML = renderMeetingFeedMarkup(snap, ui, compact)
+    lastMeetingFeedSig = nextFeedSig
+    bindMeetingFeedCardEvents()
+    const nextCount = meetingFeedEl.querySelectorAll('[data-meeting-message]').length
+    if (wasNearBottom) {
+      scrollMeetingFeedToBottom(false)
+    } else {
+      meetingFeedEl.scrollTop = savedScrollTop
+      ui.meetingSavedScrollTop = savedScrollTop
+      const newPill = document.getElementById('btn-meeting-scroll-bottom')
+      if (newPill) {
+        newPill.textContent = nextCount > prevCount ? '↓ 有新汇报' : '↓ 回到最新'
+        newPill.style.display = ''
+      }
+    }
   }
 
   // 5. Patch employee pill working/replied dots in place
@@ -545,12 +748,12 @@ function renderDynamic() {
   if (!snapshot) return
   pendingFullRender = false
   lastStructureSig = computeStructureSig(snapshot)
+  lastMeetingFeedSig = computeMeetingFeedSig(snapshot)
   ensureShell()
 
   const compact = MODE === 'sidebar'
   const snap = snapshot
-  const selected =
-    snap.liveSeats.find((s) => s.seat.id === ui.selectedSeatId) ?? snap.liveSeats[0] ?? null
+  const selected = snap.liveSeats.find((s) => s.seat.id === ui.selectedSeatId) ?? null
 
   // 1. Topbar
   const topSlot = document.getElementById('slot-topbar')
@@ -583,10 +786,10 @@ function renderDynamic() {
     }
     const actSlot = document.getElementById('slot-stage-actions')
     if (actSlot) {
-      const hasRoutes = snap.liveSeats.some((s) => Boolean(s.seat.nextSeatId))
+      const hasActiveHandoffs = (snap.activeHandoffs || []).length > 0
       actSlot.innerHTML =
-        !compact && hasRoutes
-          ? `<button type="button" class="orbit-btn" id="btn-demo-handoff" title="演示交接">✦</button>`
+        !compact && hasActiveHandoffs
+          ? `<button type="button" class="orbit-btn" id="btn-demo-handoff" title="演示当前交接光效">✦</button>`
           : ''
     }
     const menuSlot = document.getElementById('slot-desk-menu')
@@ -861,16 +1064,6 @@ function bindBottomEmployeeConsoleEvents(selected) {
     }
   }
 
-  const projSel = document.getElementById('con-project')
-  if (projSel) {
-    projSel.onchange = async () => {
-      snapshot = await req('studio.updateSeat', {
-        seatId,
-        patch: { projectId: projSel.value || null }
-      })
-      renderDynamic()
-    }
-  }
 
   const agSel = document.getElementById('con-agent')
   const modSel = document.getElementById('con-model')
@@ -979,30 +1172,487 @@ function bindBottomEmployeeConsoleEvents(selected) {
   })
 }
 
+function syncHandoffToggleInPlace(composer, targets) {
+  const wrap = document.getElementById(`${composer}-handoff-wrap`)
+  if (!wrap) return
+  const id = `btn-${composer}-handoff`
+  const key = composer === 'meeting' ? 'meetingHandoffOverride' : 'dockHandoffOverride'
+  wrap.innerHTML = renderHandoffToggleMarkup(id, targets, snapshot.liveSeats, ui[key], MODE === 'sidebar')
+  const button = document.getElementById(id)
+  button.onmousedown = (e) => e.preventDefault()
+  button.onclick = (e) => {
+    e.stopPropagation()
+    const state = computeHandoffToggleState(targets, snapshot.liveSeats, ui[key])
+    if (!state.hasWorkflowLink) return
+    ui[key] = !state.enabled
+    syncHandoffToggleInPlace(composer, targets)
+    if (e.detail === 0) document.getElementById(id)?.focus()
+  }
+}
+
+function syncMeetingMentionUiInPlace() {
+  if (!snapshot) return
+  const { hasAll, seatIds } = extractMentionedSeatIds(ui.meetingDraft, snapshot.liveSeats)
+  const set = new Set(seatIds)
+  const targetKey = seatIds.slice().sort().join(',')
+  if (targetKey !== ui.meetingHandoffTargetKey) {
+    ui.meetingHandoffOverride = null
+    ui.meetingHandoffTargetKey = targetKey
+  }
+  syncHandoffToggleInPlace('meeting', snapshot.liveSeats.filter((ls) => set.has(ls.seat.id)))
+  rootEl.querySelectorAll('[data-meeting-mention]').forEach((btn) => {
+    const id = btn.dataset.meetingMention
+    btn.classList.toggle('active', id === 'all' ? hasAll : !hasAll && set.has(id))
+  })
+  const hintEl = document.getElementById('meeting-target-hint')
+  if (hintEl) {
+    hintEl.textContent = seatIds.length > 0 ? `将发给 ${seatIds.length} 人` : '请点选 @员工'
+  }
+}
+
+function toggleMeetingMentionToken(token) {
+  const ta = document.getElementById('meeting-input')
+  if (!ta) return
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const re = new RegExp(`(?:^|\\s)${escaped}(?=\\s|$|[，。！？,!?])`, 'g')
+  let nextVal = ta.value
+  if (re.test(nextVal)) {
+    nextVal = nextVal
+      .replace(new RegExp(`(?:^|\\s)${escaped}(?=\\s|$|[，。！？,!?])`, 'g'), ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trimStart()
+  } else {
+    const prefix = nextVal && !/\s$/.test(nextVal) ? ' ' : ''
+    nextVal = `${nextVal}${prefix}${token} `
+  }
+  ta.value = nextVal
+  ui.meetingDraft = nextVal
+  autoResizeTextarea(ta, 46)
+  syncMeetingMentionUiInPlace()
+  ta.focus()
+}
+
+function bindMeetingFeedCardEvents() {
+  const feedEl = document.getElementById('slot-meeting-feed')
+  if (!feedEl || !snapshot) return
+  const compact = MODE === 'sidebar'
+
+  const loadHistBtn = document.getElementById('btn-meeting-load-history')
+  if (loadHistBtn) {
+    loadHistBtn.onclick = () => {
+      const prevHeight = feedEl.scrollHeight
+      const prevTop = feedEl.scrollTop
+      ui.meetingPinnedBottom = false
+      ui.meetingVisibleLimit =
+        Math.max(MEETING_DEFAULT_LIMIT, Number(ui.meetingVisibleLimit) || MEETING_DEFAULT_LIMIT) +
+        MEETING_DEFAULT_LIMIT
+      feedEl.innerHTML = renderMeetingFeedMarkup(snapshot, ui, compact)
+      const nextTop = Math.max(0, prevTop + (feedEl.scrollHeight - prevHeight))
+      feedEl.scrollTop = nextTop
+      ui.meetingSavedScrollTop = nextTop
+      bindMeetingFeedCardEvents()
+      const pill = document.getElementById('btn-meeting-scroll-bottom')
+      if (pill) {
+        pill.textContent = '↓ 回到最新'
+        pill.style.display = ''
+      }
+    }
+  }
+
+  const loadAllBtn = document.getElementById('btn-meeting-load-all')
+  if (loadAllBtn) {
+    loadAllBtn.onclick = () => {
+      const prevHeight = feedEl.scrollHeight
+      const prevTop = feedEl.scrollTop
+      ui.meetingPinnedBottom = false
+      ui.meetingVisibleLimit = Math.max(
+        MEETING_DEFAULT_LIMIT,
+        (snapshot.state.meetingFeed || []).length
+      )
+      feedEl.innerHTML = renderMeetingFeedMarkup(snapshot, ui, compact)
+      const nextTop = Math.max(0, prevTop + (feedEl.scrollHeight - prevHeight))
+      feedEl.scrollTop = nextTop
+      ui.meetingSavedScrollTop = nextTop
+      bindMeetingFeedCardEvents()
+      const pill = document.getElementById('btn-meeting-scroll-bottom')
+      if (pill) {
+        pill.textContent = '↓ 回到最新'
+        pill.style.display = ''
+      }
+    }
+  }
+
+  const collapseHistBtn = document.getElementById('btn-meeting-collapse-history')
+  if (collapseHistBtn) {
+    collapseHistBtn.onclick = () => {
+      ui.meetingVisibleLimit = MEETING_DEFAULT_LIMIT
+      feedEl.innerHTML = renderMeetingFeedMarkup(snapshot, ui, compact)
+      bindMeetingFeedCardEvents()
+      scrollMeetingFeedToBottom(false)
+    }
+  }
+
+  feedEl.querySelectorAll('[data-meeting-expand]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.meetingExpand
+      if (ui.expandedFeedIds.has(id)) ui.expandedFeedIds.delete(id)
+      else ui.expandedFeedIds.add(id)
+      const savedTop = feedEl.scrollTop
+      feedEl.innerHTML = renderMeetingFeedMarkup(snapshot, ui, compact)
+      feedEl.scrollTop = savedTop
+      bindMeetingFeedCardEvents()
+    }
+  })
+
+  const quoteAndPrefill = (msgId, suffix = '') => {
+    const msg = (snapshot.state.meetingFeed || []).find((m) => m.id === msgId)
+    if (!msg) return
+    ui.meetingQuote = msg
+    const authorMention = msg.authorName ? `@${msg.authorName}` : ''
+    if (authorMention && !ui.meetingDraft.includes(authorMention)) {
+      ui.meetingDraft = `${authorMention} ${suffix}${ui.meetingDraft ? ' ' + ui.meetingDraft : ''}`
+    } else if (suffix && !ui.meetingDraft.includes(suffix)) {
+      ui.meetingDraft = `${ui.meetingDraft}${ui.meetingDraft && !/\s$/.test(ui.meetingDraft) ? ' ' : ''}${suffix}`
+    }
+    renderDynamic()
+    const ta = document.getElementById('meeting-input')
+    if (ta) {
+      ta.focus()
+      ta.setSelectionRange(ta.value.length, ta.value.length)
+    }
+  }
+
+  feedEl.querySelectorAll('[data-meeting-reply-msg]').forEach((btn) => {
+    btn.onclick = () => quoteAndPrefill(btn.dataset.meetingReplyMsg)
+  })
+
+  feedEl.querySelectorAll('[data-meeting-reject-msg]').forEach((btn) => {
+    btn.onclick = () => quoteAndPrefill(btn.dataset.meetingRejectMsg, '请按以下意见修改并重新交付：')
+  })
+
+  feedEl.querySelectorAll('[data-meeting-read]').forEach((btn) => {
+    btn.onclick = async () => {
+      snapshot = await req('studio.meetingMarkRead', { messageId: btn.dataset.meetingRead })
+      renderDynamic()
+    }
+  })
+
+  feedEl.querySelectorAll('[data-meeting-open]').forEach((btn) => {
+    btn.onclick = () => void openAnswerModalFor(btn.dataset.meetingOpen)
+  })
+
+  feedEl.querySelectorAll('[data-meeting-forward-next]').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true
+      const res = await req('studio.meetingForward', {
+        messageId: btn.dataset.meetingForwardNext,
+        fromSeatId: btn.dataset.fromSeat,
+        toSeatId: btn.dataset.toSeat
+      })
+      snapshot = res.snapshot
+      setBanner(res.outcome.detail, !res.outcome.delivered)
+      renderDynamic()
+    }
+  })
+
+  feedEl.querySelectorAll('[data-meeting-forward-select]').forEach((sel) => {
+    sel.onchange = async () => {
+      const toSeatId = sel.value
+      if (!toSeatId) return
+      sel.disabled = true
+      const res = await req('studio.meetingForward', {
+        messageId: sel.dataset.meetingForwardSelect,
+        fromSeatId: sel.dataset.fromSeat,
+        toSeatId
+      })
+      snapshot = res.snapshot
+      setBanner(res.outcome.detail, !res.outcome.delivered)
+      renderDynamic()
+    }
+  })
+
+  feedEl.querySelectorAll('[data-goto-seat]').forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation()
+      const res = await req('studio.openEmployeeChat', { seatId: btn.dataset.gotoSeat })
+      setBanner(res.message, !res.opened)
+      renderDynamic()
+    }
+  })
+}
+
+function bindMeetingEvents() {
+  const home = document.querySelector('[data-meeting-home]')
+  if (home) {
+    home.onclick = () => {
+      selectSeat(null)
+      ui.activeModal = null
+      ui.emptyDeskMenu = null
+      renderDynamic()
+    }
+  }
+
+  const compact = MODE === 'sidebar'
+  const feedEl = document.getElementById('slot-meeting-feed')
+  if (feedEl) {
+    if (ui.meetingPinnedBottom) {
+      scrollMeetingFeedToBottom(false)
+    } else {
+      feedEl.scrollTop = ui.meetingSavedScrollTop
+      const nearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 44
+      const newPill = document.getElementById('btn-meeting-scroll-bottom')
+      if (newPill) newPill.style.display = nearBottom ? 'none' : ''
+    }
+    feedEl.onscroll = () => {
+      const nearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 44
+      ui.meetingPinnedBottom = nearBottom
+      ui.meetingSavedScrollTop = feedEl.scrollTop
+      const newPill = document.getElementById('btn-meeting-scroll-bottom')
+      if (newPill) {
+        if (nearBottom) {
+          newPill.style.display = 'none'
+          newPill.textContent = '↓ 回到最新'
+        } else if (feedEl.scrollHeight - feedEl.clientHeight > 80) {
+          newPill.style.display = ''
+        }
+      }
+    }
+  }
+
+  const scrollBottomBtn = document.getElementById('btn-meeting-scroll-bottom')
+  if (scrollBottomBtn && feedEl) {
+    scrollBottomBtn.onclick = () => scrollMeetingFeedToBottom(true)
+  }
+
+  bindMeetingFeedCardEvents()
+
+  rootEl.querySelectorAll('[data-meeting-filter]').forEach((btn) => {
+    btn.onclick = () => {
+      ui.meetingFilter = btn.dataset.meetingFilter || 'all'
+      ui.meetingVisibleLimit = MEETING_DEFAULT_LIMIT
+      ui.meetingPinnedBottom = true
+      renderDynamic()
+    }
+  })
+
+  const emp = document.getElementById('meeting-employee-filter')
+  if (emp) {
+    emp.onchange = () => {
+      ui.meetingEmployeeFilter = emp.value
+      ui.meetingVisibleLimit = MEETING_DEFAULT_LIMIT
+      ui.meetingPinnedBottom = true
+      renderDynamic()
+    }
+  }
+
+  const search = document.getElementById('meeting-search')
+  if (search) {
+    search.oninput = () => {
+      ui.meetingSearch = search.value
+      ui.meetingVisibleLimit = MEETING_DEFAULT_LIMIT
+      ui.meetingPinnedBottom = true
+      if (feedEl && snapshot) {
+        feedEl.innerHTML = renderMeetingFeedMarkup(snapshot, ui, compact)
+        bindMeetingFeedCardEvents()
+        scrollMeetingFeedToBottom(false)
+      }
+    }
+  }
+
+  rootEl.querySelectorAll('[data-meeting-mention]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.dataset.meetingMention
+      if (id === 'all') {
+        toggleMeetingMentionToken('@全员')
+        return
+      }
+      const name = snapshot.liveSeats.find((s) => s.seat.id === id)?.seat.name
+      if (name) toggleMeetingMentionToken(`@${name}`)
+    }
+  })
+
+  const clearQuote = document.getElementById('btn-meeting-clear-quote')
+  if (clearQuote) {
+    clearQuote.onclick = () => {
+      ui.meetingQuote = null
+      renderDynamic()
+    }
+  }
+
+  const send = async () => {
+    const readyAtts = ui.meetingAttachments.filter((a) => !a.uploading && a.absPath)
+    if (ui.meetingAttachments.some((a) => a.uploading)) {
+      setBanner('图片正在保存中，请稍候一秒再发送')
+      renderDynamic()
+      return
+    }
+    const prompt = ui.meetingDraft.trim()
+    if (!prompt && readyAtts.length === 0) return
+    const { hasAll, seatIds } = extractMentionedSeatIds(prompt, snapshot.liveSeats)
+    if (seatIds.length === 0) {
+      setBanner('请先点选上方 @员工 或输入 @全员 / @同事 指定执行人', true)
+      renderDynamic()
+      return
+    }
+    closeSuggestMenu()
+    const payloadAtts = stripAttachmentPreviews(readyAtts)
+    const quoteId = ui.meetingQuote?.id || null
+    const useNew = ui.meetingNewSession
+    const targets = snapshot.liveSeats.filter((ls) => seatIds.includes(ls.seat.id))
+    const handoff = computeHandoffToggleState(targets, snapshot.liveSeats, ui.meetingHandoffOverride)
+    ui.meetingHandoffOverride = null
+    ui.meetingHandoffTargetKey = ''
+    ui.meetingDraft = ''
+    ui.meetingAttachments = []
+    ui.meetingQuote = null
+    ui.meetingNewSession = false
+    setBanner(`已派发给 ${seatIds.length} 位员工，回复将自动汇入会议室…`)
+    renderDynamic()
+    const res = await req('studio.meetingSend', {
+      prompt,
+      targetSeatIds: seatIds,
+      broadcastAll: hasAll,
+      ...(handoff.hasWorkflowLink ? { autoHandoff: handoff.enabled } : {}),
+      quoteMessageId: quoteId,
+      newSession: useNew,
+      ...(payloadAtts.length > 0 ? { attachments: payloadAtts } : {})
+    })
+    snapshot = res.snapshot
+    setBanner(res.detail, !res.delivered)
+    ui.meetingPinnedBottom = true
+    renderDynamic()
+    scrollMeetingFeedToBottom(false)
+  }
+
+  const ta = document.getElementById('meeting-input')
+  if (ta) {
+    bindRichComposer('meeting', ta, null, () => void send())
+    syncMeetingMentionUiInPlace()
+  }
+
+  const sendBtn = document.getElementById('btn-meeting-send')
+  if (sendBtn) sendBtn.onclick = () => void send()
+
+  const newBtn = document.getElementById('btn-meeting-new')
+  if (newBtn) {
+    newBtn.onclick = () => {
+      ui.meetingNewSession = !ui.meetingNewSession
+      renderDynamic()
+    }
+  }
+
+  const readAll = document.getElementById('btn-meeting-readall')
+  if (readAll) {
+    readAll.onclick = async () => {
+      snapshot = await req('studio.meetingMarkRead', { all: true })
+      setBanner('已将会议室全部汇报标为已读')
+      renderDynamic()
+    }
+  }
+
+  const sync = document.getElementById('btn-meeting-sync')
+  if (sync) {
+    sync.onclick = async () => {
+      sync.disabled = true
+      try {
+        const res = await req('studio.meetingSyncReports')
+        snapshot = res.snapshot
+        ui.meetingPinnedBottom = true
+        setBanner(res.addedCount > 0 ? `已同步 ${res.addedCount} 条新汇报到会议室` : '会议室已是最新状态')
+      } finally {
+        renderDynamic()
+      }
+    }
+  }
+
+  const stand = document.getElementById('btn-meeting-standup')
+  if (stand) {
+    stand.onclick = () => {
+      ui.meetingDraft = '@全员 请用三句话同步当前工作进度、产出文件路径与卡点。'
+      renderDynamic()
+      const inp = document.getElementById('meeting-input')
+      if (inp) {
+        inp.focus()
+        inp.setSelectionRange(inp.value.length, inp.value.length)
+      }
+    }
+  }
+}
+
 function bindAllEvents(selected) {
+  bindMeetingEvents()
   // Topbar
   const projBtn = document.getElementById('btn-project-switcher')
   if (projBtn) {
     projBtn.onclick = (e) => {
       e.stopPropagation()
       ui.projectMenuOpen = !ui.projectMenuOpen
+      if (!ui.projectMenuOpen) ui.confirmResetSessions = false
       renderDynamic()
     }
   }
   rootEl.querySelectorAll('[data-pick-project]').forEach((btn) => {
     btn.onclick = async () => {
       ui.projectMenuOpen = false
-      snapshot = await req('studio.setActiveProject', { projectId: btn.dataset.pickProject || null })
-      setBanner(`已切换项目：${getActiveProjectLabel(snapshot)}`)
+      ui.confirmResetSessions = false
+      const key = btn.dataset.pickProject
+      if (MODE === 'hall') {
+        const picked = snapshot.scopes.find((s) => s.scopeKey === key)
+        if (picked && key !== boundScopeKey) {
+          const res = await req('studio.openHall', { scopeKey: key, projectId: picked.projectId, workspaceId: picked.workspaceId })
+          setBanner(res.opened ? `已在新标签页打开「${picked.workspaceName}」的独立大厅（当前标签页保持隔离锁定）` : res.message, !res.opened)
+        }
+      } else {
+        sidebarFollowWorkspace = !key
+        ++focusSequence
+        if (sidebarFollowWorkspace) await followFocus()
+        else await switchLocalScope(key)
+      }
       renderDynamic()
     }
   })
+
+  const resetSessBtn = document.getElementById('btn-reset-scope-sessions')
+  if (resetSessBtn) {
+    resetSessBtn.onclick = async (e) => {
+      e.stopPropagation()
+      if (!ui.confirmResetSessions) {
+        ui.confirmResetSessions = true
+        renderDynamic()
+        return
+      }
+      ui.confirmResetSessions = false
+      ui.projectMenuOpen = false
+      resetSessBtn.disabled = true
+      const res = await req('studio.resetScopeSessions')
+      snapshot = res.snapshot
+      setBanner(res.message)
+      renderDynamic()
+    }
+  }
+
+  const pruneScopesBtn = document.getElementById('btn-prune-missing-scopes')
+  if (pruneScopesBtn) {
+    pruneScopesBtn.onclick = async (e) => {
+      e.stopPropagation()
+      ui.projectMenuOpen = false
+      ui.confirmResetSessions = false
+      const res = await req('studio.pruneMissingScopes')
+      snapshot = res.snapshot
+      setBanner(res.message)
+      renderDynamic()
+    }
+  }
 
   rootEl.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.onclick = () => {
       ui.tab = btn.dataset.tab
       ui.emptyDeskMenu = null
       ui.projectMenuOpen = false
+      if (ui.tab === 'office' && !ui.selectedSeatId) {
+        ui.meetingVisibleLimit = MEETING_DEFAULT_LIMIT
+        ui.meetingPinnedBottom = true
+      }
       renderDynamic()
     }
   })
@@ -1053,15 +1703,7 @@ function bindAllEvents(selected) {
     ui.tab = 'hr'
     renderDynamic()
   }
-  const emptyAddDept = document.getElementById('btn-empty-add-dept')
-  if (emptyAddDept) {
-    emptyAddDept.onclick = () => {
-      ui.addingDeptInline = true
-      ui.activeDrawer = MODE === 'sidebar' ? 'cubicles' : null
-      renderDynamic()
-    }
-  }
-  ;['btn-empty-hire', 'btn-empty-hire-inline', 'btn-empty-hire-right'].forEach((id) => {
+  ;['btn-empty-hire', 'btn-empty-hire-right'].forEach((id) => {
     const btn = document.getElementById(id)
     if (btn) btn.onclick = openAddEmployee
   })
@@ -1160,6 +1802,7 @@ function bindAllEvents(selected) {
   }
 
   const toggleNewSess = document.getElementById('btn-toggle-new-session')
+  if (selected) syncHandoffToggleInPlace('dock', [selected])
   if (toggleNewSess) {
     toggleNewSess.onclick = () => {
       ui.newSessionMode = !ui.newSessionMode
@@ -1229,7 +1872,7 @@ function bindAllEvents(selected) {
   rootEl.querySelectorAll('[data-select-seat]').forEach((btn) => {
     btn.onclick = () => {
       const sid = btn.dataset.selectSeat
-      ui.selectedSeatId = sid
+      selectSeat(sid)
       ui.editingPurpose = false
       ui.emptyDeskMenu = null
       const ls = snapshot.liveSeats.find((s) => s.seat.id === sid)
@@ -1373,6 +2016,8 @@ async function dispatchFromDock(selected) {
   closeSuggestMenu()
   const useNewSession = ui.newSessionMode
   const payloadAtts = stripAttachmentPreviews(readyAtts)
+  const handoff = computeHandoffToggleState([selected], snapshot.liveSeats, ui.dockHandoffOverride)
+  ui.dockHandoffOverride = null
   ui.taskDraft = ''
   ui.dockAttachments = []
   ui.newSessionMode = false
@@ -1381,6 +2026,7 @@ async function dispatchFromDock(selected) {
   const res = await req('studio.dispatchTask', {
     seatId: selected.seat.id,
     prompt: text,
+    ...(handoff.hasWorkflowLink ? { autoHandoff: handoff.enabled } : {}),
     newSession: useNewSession,
     focusWindow: false,
     ...(payloadAtts.length > 0 ? { attachments: payloadAtts } : {})
@@ -1394,7 +2040,14 @@ function bindMemoryModalEvents(selected) {
   if (ui.activeModal !== 'memory' || !selected) return
   const seatId = ui.memoryData?.seatId || selected.seat.id
   const ta = document.getElementById('memory-editor-ta')
-  if (ta) ta.oninput = () => (ui.memoryDraft = ta.value)
+  const field = ui.memoryTab === 'project' ? 'memoryProjectDraft' : 'memoryDraft'
+  if (ta) ta.oninput = () => (ui[field] = ta.value)
+  rootEl.querySelectorAll('[data-memory-tab]').forEach((btn) => {
+    btn.onclick = () => {
+      ui.memoryTab = btn.dataset.memoryTab
+      renderDynamic()
+    }
+  })
   const cancelFoot = document.getElementById('btn-close-modal-foot')
   if (cancelFoot) {
     cancelFoot.onclick = () => {
@@ -1406,9 +2059,22 @@ function bindMemoryModalEvents(selected) {
   if (saveBtn) {
     saveBtn.onclick = async () => {
       saveBtn.disabled = true
-      const res = await req('studio.saveEmployeeMemory', { seatId, memoryMd: ui.memoryDraft })
+      const res = await req('studio.saveEmployeeMemory', { seatId, target: ui.memoryTab, memoryMd: ui[field] })
       snapshot = res.snapshot
       ui.activeModal = null
+      setBanner(res.message)
+      renderDynamic()
+    }
+  }
+  const moveLeaksBtn = document.getElementById('btn-move-memory-leaks')
+  if (moveLeaksBtn) {
+    moveLeaksBtn.onclick = async () => {
+      moveLeaksBtn.disabled = true
+      const res = await req('studio.moveMemoryLeaksToProject', { seatId })
+      snapshot = res.snapshot
+      ui.memoryData = res.memory
+      ui.memoryProjectDraft = res.memory?.projectMemoryMd || ''
+      ui.memoryDraft = res.memory?.memoryMd || ''
       setBanner(res.message)
       renderDynamic()
     }
@@ -1499,30 +2165,37 @@ function getComposerTextarea(targetKey) {
   if (targetKey === 'dock') return document.getElementById('dock-task-input')
   if (targetKey === 'hr') return document.getElementById('dock-hr-input')
   if (targetKey === 'followup') return document.getElementById('answer-followup-input')
+  if (targetKey === 'meeting') return document.getElementById('meeting-input')
   return null
 }
 
 function getComposerDraft(targetKey) {
   if (targetKey === 'dock') return ui.taskDraft
   if (targetKey === 'hr') return ui.ruleDraft
+  if (targetKey === 'meeting') return ui.meetingDraft
   return ui.followupDraft
 }
 
 function setComposerDraft(targetKey, value) {
   if (targetKey === 'dock') ui.taskDraft = value
   else if (targetKey === 'hr') ui.ruleDraft = value
-  else ui.followupDraft = value
+  else if (targetKey === 'meeting') {
+    ui.meetingDraft = value
+    syncMeetingMentionUiInPlace()
+  } else ui.followupDraft = value
 }
 
 function getComposerAttachments(targetKey) {
   if (targetKey === 'dock') return ui.dockAttachments
   if (targetKey === 'hr') return ui.hrAttachments
+  if (targetKey === 'meeting') return ui.meetingAttachments
   return ui.followupAttachments
 }
 
 function setComposerAttachments(targetKey, nextList) {
   if (targetKey === 'dock') ui.dockAttachments = nextList
   else if (targetKey === 'hr') ui.hrAttachments = nextList
+  else if (targetKey === 'meeting') ui.meetingAttachments = nextList
   else ui.followupAttachments = nextList
 }
 
@@ -1568,6 +2241,7 @@ function readFileAsDataUrl(file) {
 }
 
 async function ingestImageFiles(targetKey, files, seatId) {
+  const epoch = scopeEpoch
   const imageFiles = Array.from(files || []).filter(
     (f) => f && (String(f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name || ''))
   )
@@ -1578,6 +2252,7 @@ async function ingestImageFiles(targetKey, files, seatId) {
     let previewUrl = ''
     try {
       previewUrl = await readFileAsDataUrl(file)
+      if (epoch !== scopeEpoch) return
     } catch {
       continue
     }
@@ -1604,6 +2279,7 @@ async function ingestImageFiles(targetKey, files, seatId) {
       )
       renderAttachmentTrayInPlace(targetKey)
     } catch (err) {
+      if (epoch !== scopeEpoch) return
       setComposerAttachments(
         targetKey,
         getComposerAttachments(targetKey).filter((item) => item.id !== tempId)
@@ -1646,12 +2322,53 @@ function detectSuggestTrigger(ta) {
   return { trigger, query, startIdx, endIdx: pos }
 }
 
-function buildSlashItems(seatId, query) {
+function buildSlashItems(seatId, query, targetKey = 'dock') {
   const q = query.trim().toLowerCase()
-  const ls = snapshot?.liveSeats.find((s) => s.seat.id === seatId) ?? null
   const items = []
   const seen = new Set()
 
+  // 0. Meeting-specific quick commands first in Meeting Hall
+  if (targetKey === 'meeting') {
+    const meetingCmds = [
+      { slug: 'standup', meta: '一键填入全员站会同步模板 (@全员)', action: 'meeting_standup' },
+      { slug: 'readall', meta: '将会议室全部汇报标记为已读', action: 'meeting_readall' },
+      { slug: 'new', meta: '切换本次会议指令为新开干净会话', action: 'meeting_new_session' }
+    ]
+    for (const cmd of meetingCmds) {
+      if (!q || cmd.slug.includes(q) || cmd.meta.toLowerCase().includes(q)) {
+        items.push({
+          group: '会议室快捷指令',
+          kind: 'command',
+          icon: '🏛',
+          label: `/${cmd.slug}`,
+          meta: cmd.meta,
+          action: cmd.action
+        })
+      }
+    }
+    // Skills of currently @-mentioned employees in the meeting input
+    const { seatIds } = extractMentionedSeatIds(ui.meetingDraft, snapshot?.liveSeats ?? [])
+    for (const sid of seatIds) {
+      const mSeat = snapshot?.liveSeats.find((s) => s.seat.id === sid)
+      for (const slug of mSeat?.installedSkills ?? []) {
+        if (seen.has(slug.toLowerCase())) continue
+        seen.add(slug.toLowerCase())
+        const cat = (ui.skillCatalog ?? []).find((c) => c.slug.toLowerCase() === slug.toLowerCase())
+        if (!q || slug.toLowerCase().includes(q) || (cat?.name || '').toLowerCase().includes(q)) {
+          items.push({
+            group: `${mSeat.seat.name} 已装技能`,
+            kind: 'skill',
+            icon: '✦',
+            label: `/${slug}`,
+            meta: cat?.name && cat.name !== slug ? cat.name : '读取 SKILL.md 执行',
+            insertText: `/${slug} `
+          })
+        }
+      }
+    }
+  }
+
+  const ls = snapshot?.liveSeats.find((s) => s.seat.id === seatId) ?? null
   // 1. Employee's installed skills
   for (const slug of ls?.installedSkills ?? []) {
     if (seen.has(slug.toLowerCase())) continue
@@ -1690,42 +2407,67 @@ function buildSlashItems(seatId, query) {
     }
   }
 
-  // 3. Studio quick slash commands
-  const cmds = [
-    { slug: 'new', meta: '切换新开干净会话（不续接旧上下文）', action: 'new_session' },
-    { slug: 'handoff', meta: '立刻将当前产出交接给下一棒同事', action: 'handoff' },
-    { slug: 'skills', meta: '打开安人事 · 技能与岗位规则弹窗', action: 'open_rules' },
-    { slug: 'github', meta: '前往制度官去 GitHub 淘专业 Skills', action: 'open_hr' }
-  ]
-  for (const cmd of cmds) {
-    if (!q || cmd.slug.includes(q) || cmd.meta.toLowerCase().includes(q)) {
-      items.push({
-        group: '工作室快捷指令',
-        kind: 'command',
-        icon: '⚡',
-        label: `/${cmd.slug}`,
-        meta: cmd.meta,
-        action: cmd.action
-      })
+  // 3. Studio quick slash commands (single-seat mode)
+  if (targetKey !== 'meeting') {
+    const cmds = [
+      { slug: 'new', meta: '切换新开干净会话（不续接旧上下文）', action: 'new_session' },
+      { slug: 'handoff', meta: '立刻将当前产出交接给下一棒同事', action: 'handoff' },
+      { slug: 'skills', meta: '打开安人事 · 技能与岗位规则弹窗', action: 'open_rules' },
+      { slug: 'github', meta: '前往制度官去 GitHub 淘专业 Skills', action: 'open_hr' }
+    ]
+    for (const cmd of cmds) {
+      if (!q || cmd.slug.includes(q) || cmd.meta.toLowerCase().includes(q)) {
+        items.push({
+          group: '工作室快捷指令',
+          kind: 'command',
+          icon: '⚡',
+          label: `/${cmd.slug}`,
+          meta: cmd.meta,
+          action: cmd.action
+        })
+      }
     }
   }
   return items.slice(0, 18)
 }
 
-function buildColleagueMentionItems(query) {
+function buildColleagueMentionItems(query, includeBroadcastAll = false) {
   const q = query.trim().toLowerCase()
-  return (snapshot?.liveSeats ?? [])
-    .filter((ls) => !q || ls.seat.name.toLowerCase().includes(q) || ls.seat.title.toLowerCase().includes(q))
-    .slice(0, 6)
-    .map((ls) => ({
-      group: '公司同事',
+  const list = []
+  if (
+    includeBroadcastAll &&
+    (!q || '全员'.includes(q) || 'all'.includes(q))
+  ) {
+    list.push({
+      group: '点名员工',
+      kind: 'seat',
+      icon: '全',
+      iconColor: '#b9822c',
+      label: '@全员',
+      meta: '同步发给全部业务员工（不含人事官）',
+      insertText: '@全员 '
+    })
+  }
+  for (const ls of snapshot?.liveSeats ?? []) {
+    if (
+      q &&
+      !ls.seat.name.toLowerCase().includes(q) &&
+      !ls.seat.title.toLowerCase().includes(q) &&
+      !ls.department.name.toLowerCase().includes(q)
+    ) {
+      continue
+    }
+    list.push({
+      group: includeBroadcastAll ? '点名员工' : '公司同事',
       kind: 'seat',
       icon: ls.seat.name.slice(0, 1),
       iconColor: ls.seat.look.outfitColor || '#7cb5ec',
       label: `@${ls.seat.name}`,
-      meta: `${ls.department.name} · ${ls.seat.title}`,
+      meta: `${ls.isOfficialBot ? 'BOT · ' : ''}${ls.department.name} · ${ls.seat.title}`,
       insertText: `@${ls.seat.name} `
-    }))
+    })
+  }
+  return list.slice(0, 10)
 }
 
 function renderSuggestPopover() {
@@ -1799,10 +2541,24 @@ async function acceptSuggestItem(item) {
     ta.value = nextVal
     setComposerDraft(targetKey, nextVal)
     autoResizeTextarea(ta)
-    const selected =
-      snapshot?.liveSeats.find((s) => s.seat.id === ui.selectedSeatId) ?? snapshot?.liveSeats[0] ?? null
+    const selected = snapshot?.liveSeats.find((s) => s.seat.id === ui.selectedSeatId) ?? null
     if (item.action === 'new_session') {
       ui.newSessionMode = !ui.newSessionMode
+      renderDynamic()
+    } else if (item.action === 'meeting_new_session') {
+      ui.meetingNewSession = !ui.meetingNewSession
+      renderDynamic()
+    } else if (item.action === 'meeting_standup') {
+      ui.meetingDraft = '@全员 请用三句话同步当前工作进度、产出文件路径与卡点。'
+      renderDynamic()
+      const inp = document.getElementById('meeting-input')
+      if (inp) {
+        inp.focus()
+        inp.setSelectionRange(inp.value.length, inp.value.length)
+      }
+    } else if (item.action === 'meeting_readall') {
+      snapshot = await req('studio.meetingMarkRead', { all: true })
+      setBanner('已将会议室全部汇报标为已读')
       renderDynamic()
     } else if (item.action === 'open_rules' && selected) {
       ui.stewardTargetId = selected.seat.id
@@ -1849,13 +2605,14 @@ function updateSuggestFromTextarea(targetKey, ta, seatId) {
 
   if (hit.trigger === '/') {
     ui.suggest.loading = false
-    ui.suggest.items = buildSlashItems(seatId, hit.query)
+    ui.suggest.items = buildSlashItems(seatId, hit.query, targetKey)
     renderSuggestPopover()
     return
   }
 
-  // '@' trigger: show matching colleagues immediately while fetching workspace files
-  const colleagues = buildColleagueMentionItems(hit.query)
+  // '@' trigger: in Meeting Hall put @全员 + employees FIRST, then workspace files!
+  const isMeeting = targetKey === 'meeting'
+  const colleagues = buildColleagueMentionItems(hit.query, isMeeting)
   ui.suggest.loading = true
   ui.suggest.items = colleagues
   renderSuggestPopover()
@@ -1867,7 +2624,7 @@ function updateSuggestFromTextarea(targetKey, ta, seatId) {
       const res = await req('studio.searchWorkspaceFiles', { seatId, query: hit.query })
       if (!ui.suggest.open || ui.suggest.reqSeq !== reqSeq || ui.suggest.targetKey !== targetKey) return
       const fileItems = (res.files ?? []).map((f) => ({
-        group: res.rootPath ? `项目文件` : '项目文件',
+        group: '项目文件',
         kind: 'file',
         icon: f.isDir ? '📁' : '📄',
         label: f.name,
@@ -1875,7 +2632,7 @@ function updateSuggestFromTextarea(targetKey, ta, seatId) {
         insertText: `${formatMentionToken(f.path)} `
       }))
       ui.suggest.loading = false
-      ui.suggest.items = [...fileItems, ...colleagues]
+      ui.suggest.items = isMeeting ? [...colleagues, ...fileItems] : [...fileItems, ...colleagues]
       ui.suggest.activeIdx = 0
       renderSuggestPopover()
     } catch {
@@ -2212,6 +2969,13 @@ function bindRulesModalEvents(selected) {
   const ta = document.getElementById('rule-instruction-input')
   if (ta) ta.oninput = () => (ui.ruleDraft = ta.value)
 
+  rootEl.querySelectorAll('[data-rule-scope]').forEach((btn) => {
+    btn.onclick = () => {
+      ui.ruleScopeDraft = btn.dataset.ruleScope === 'global' ? 'global' : 'project'
+      renderDynamic()
+    }
+  })
+
   const addBtn = document.getElementById('btn-install-rule')
   if (addBtn) {
     addBtn.onclick = async () => {
@@ -2221,7 +2985,8 @@ function bindRulesModalEvents(selected) {
       const res = await req('studio.delegateToSteward', {
         targetSeatId: seatId,
         instruction,
-        mode: 'quick_rule'
+        mode: 'quick_rule',
+        ruleScope: ui.ruleScopeDraft || 'project'
       })
       snapshot = res.snapshot
       ui.ruleDraft = ''
@@ -2270,6 +3035,17 @@ function bindRulesModalEvents(selected) {
     }
   })
 
+  rootEl.querySelectorAll('[data-move-rule-scope]').forEach((btn) => {
+    btn.onclick = async () => {
+      snapshot = await req('studio.moveRuleScope', {
+        seatId,
+        ruleId: btn.dataset.moveRuleScope,
+        targetScope: btn.dataset.targetScope === 'project' ? 'project' : 'global'
+      })
+      setBanner(btn.dataset.targetScope === 'project' ? '已转为仅本项目规则' : '已转为全公司通用规则')
+      renderDynamic()
+    }
+  })
   rootEl.querySelectorAll('[data-toggle-rule]').forEach((btn) => {
     btn.onclick = async () => {
       snapshot = await req('studio.toggleRule', {
@@ -2358,13 +3134,6 @@ function bindSettingsDrawerEvents(selected) {
     }
   }
 
-  const projSel = document.getElementById('drw-project')
-  if (projSel) {
-    projSel.onchange = async () => {
-      snapshot = await req('studio.updateSeat', { seatId, patch: { projectId: projSel.value || null } })
-      renderDynamic()
-    }
-  }
 
   rootEl.querySelectorAll('[data-drw-policy]').forEach((btn) => {
     btn.onclick = async () => {
@@ -2553,6 +3322,13 @@ function bindHrPageEvents() {
     return biz[0]?.seat.id || ''
   }
 
+  rootEl.querySelectorAll('[data-rule-scope]').forEach((btn) => {
+    btn.onclick = () => {
+      ui.ruleScopeDraft = btn.dataset.ruleScope === 'global' ? 'global' : 'project'
+      renderDynamic()
+    }
+  })
+
   const ruleBtn = document.getElementById('btn-hr-install-rule')
   if (ruleBtn) {
     ruleBtn.onclick = async () => {
@@ -2563,7 +3339,8 @@ function bindHrPageEvents() {
       const res = await req('studio.delegateToSteward', {
         targetSeatId,
         instruction,
-        mode: 'quick_rule'
+        mode: 'quick_rule',
+        ruleScope: ui.ruleScopeDraft || 'project'
       })
       snapshot = res.snapshot
       ui.ruleDraft = ''
@@ -2601,6 +3378,17 @@ function bindHrPageEvents() {
   if (hrGhBtn) hrGhBtn.onclick = () => void runGithubSkillSearch(ui.ghQuery)
   const curTargetId = getHrTargetId()
   bindGithubSkillInstallButtons(curTargetId)
+  rootEl.querySelectorAll('[data-hr-move-rule]').forEach((btn) => {
+    btn.onclick = async () => {
+      snapshot = await req('studio.moveRuleScope', {
+        seatId: curTargetId,
+        ruleId: btn.dataset.hrMoveRule,
+        targetScope: btn.dataset.targetScope === 'project' ? 'project' : 'global'
+      })
+      setBanner(btn.dataset.targetScope === 'project' ? '已转为仅本项目规则' : '已转为全公司通用规则')
+      renderDynamic()
+    }
+  })
   rootEl.querySelectorAll('[data-hr-toggle-rule]').forEach((btn) => {
     btn.onclick = async () => {
       snapshot = await req('studio.toggleRule', {
@@ -2756,7 +3544,7 @@ function bindHrPageEvents() {
           agent: ui.hireAgent,
           model: ui.hireModel || null,
           effort: ui.hireEffort || null,
-          projectId: null,
+
           handoffPolicy: ui.hirePolicy,
           nextSeatId: ui.hireNextId || null,
           soulPurpose: ui.hirePurpose.trim() || `你是${ui.hireTitle.trim() || name}`,
@@ -2765,7 +3553,7 @@ function bindHrPageEvents() {
         })
         snapshot = res.snapshot
         syncDefaults(snapshot)
-        ui.selectedSeatId = res.seatId
+        selectSeat(res.seatId)
         ui.hireName = ''
         ui.hireTitle = ''
         ui.hirePurpose = ''
@@ -2798,6 +3586,7 @@ document.addEventListener('click', (e) => {
   }
   if (ui.projectMenuOpen && !e.target.closest('.project-wrap')) {
     ui.projectMenuOpen = false
+    ui.confirmResetSessions = false
     renderDynamic()
   }
   if (ui.modelPopoverOpen && !e.target.closest('.composer-model-wrap')) {
@@ -2819,8 +3608,44 @@ document.addEventListener('focusout', () => {
   }, 120)
 })
 
+function handleReturnToStudioView() {
+  if (ui.selectedSeatId || (MODE !== 'sidebar' && ui.tab !== 'office')) return
+  // If user is not actively browsing expanded older history, snap straight to the newest message!
+  if (ui.meetingVisibleLimit <= MEETING_DEFAULT_LIMIT || ui.meetingPinnedBottom) {
+    scrollMeetingFeedToBottom(false)
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) handleReturnToStudioView()
+})
+
+window.addEventListener('focus', () => {
+  handleReturnToStudioView()
+})
+
 async function boot() {
   window.orca.plugin.on('studio.updated', (nextSnap) => {
+    if (!boundScopeKey || !nextSnap?.scopeKey || !snapshot) return
+    if (nextSnap.scopeKey !== boundScopeKey) {
+      // Keep pure numeric cross-project radar counts fresh without touching this tab's content!
+      if (Array.isArray(nextSnap.scopes)) {
+        const byKey = new Map((snapshot.scopes || []).map((s) => [s.scopeKey, s]))
+        for (const sc of nextSnap.scopes) {
+          if (sc.scopeKey !== boundScopeKey) byKey.set(sc.scopeKey, sc)
+        }
+        snapshot.scopes = [...byKey.values()]
+        const badgeWrap = document.getElementById('scope-other-badge-wrap')
+        if (badgeWrap) badgeWrap.innerHTML = renderOtherScopesBadgeHtml(snapshot)
+      }
+      if (nextSnap.companyRevision > lastCompanyRevision) {
+        lastCompanyRevision = nextSnap.companyRevision
+        void refreshCurrentScopeQuietly()
+      }
+      return
+    }
+    if (nextSnap.companyRevision < lastCompanyRevision || nextSnap.state.updatedAt < snapshot.state.updatedAt) return
+    lastCompanyRevision = nextSnap.companyRevision
     snapshot = nextSnap
     syncDefaults(snapshot)
     const nextSig = computeStructureSig(snapshot)
@@ -2844,7 +3669,23 @@ async function boot() {
   })
 
   try {
-    snapshot = await req('studio.snapshot', { refreshCli: false })
+    if (MODE === 'hall') {
+      const doc = await window.orca.document.get()
+      if (doc.content?.kind !== 'text') throw new Error('无法读取大厅项目锚点')
+      documentScopeHint = JSON.parse(doc.content.text.replace(/^\uFEFF/, ''))
+      if (documentScopeHint?.schema !== 'company-studio/v1' && !documentScopeHint?.scopeKey && !documentScopeHint?.workspacePath && !documentScopeHint?.workspace &&
+          !documentScopeHint?.workspaceName && !documentScopeHint?.workspaceId && !documentScopeHint?.projectId) {
+        throw new Error('大厅文件缺少项目锚点，请从对应工作区重新打开大厅')
+      }
+    }
+    snapshot = await req('studio.snapshot', { refreshCli: false, scopeHint: documentScopeHint, followFocusedWorkspace: sidebarFollowWorkspace })
+    boundScopeKey = snapshot.scopeKey
+    lastCompanyRevision = snapshot.companyRevision
+    if (MODE === 'sidebar') {
+      window.orca.on('workspace.changed', ({ context }) => {
+        if (context?.workspaceId) void followFocus(context.workspaceId)
+      })
+    }
     syncDefaults(snapshot)
     renderDynamic()
     void loadSkills('')

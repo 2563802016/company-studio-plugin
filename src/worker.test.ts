@@ -2,8 +2,9 @@
 import os from 'node:os'
 import path from 'node:path'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
-import { normalizeSessionUuid, toOrcaSessionHandle } from './orca-cli-bridge'
-import { migrateEmployeeHomeToOfficialBot } from './skill-hunter'
+import type { CompanyState } from './protocol'
+import { type LiveAgentSessionRow, dispatchToOfficialBotScoped, normalizeSessionUuid, toOrcaSessionHandle } from './orca-cli-bridge'
+import { buildProjectMemorySlug, migrateEmployeeHomeToOfficialBot } from './skill-hunter'
 import * as workerMod from './worker'
 
 process.env.ORCA_COMPANY_STUDIO_DISABLE_CLI = '1'
@@ -11,16 +12,16 @@ process.env.ORCA_COMPANY_STUDIO_DISABLE_CLI = '1'
 describe('AI Company Studio worker', () => {
   test('normalizes structured-agent-session and orca_session_id handles reliably', () => {
     assert.equal(
-      normalizeSessionUuid('structured-agent-session-12345678-9abc-4def-8123-456789abcdef'),
-      '12345678-9abc-4def-8123-456789abcdef'
+      normalizeSessionUuid('structured-agent-session-1d350b6d-5d52-4284-8a3b-38e6866ad5a2'),
+      '1d350b6d-5d52-4284-8a3b-38e6866ad5a2'
     )
     assert.equal(
-      normalizeSessionUuid('structured-agent-session-12345678-9abc-4def-8123-456789abcdef:deadbeef'),
-      '12345678-9abc-4def-8123-456789abcdef'
+      normalizeSessionUuid('structured-agent-session-1d350b6d-5d52-4284-8a3b-38e6866ad5a2:c5ac4a13'),
+      '1d350b6d-5d52-4284-8a3b-38e6866ad5a2'
     )
     assert.equal(
-      toOrcaSessionHandle('structured-agent-session-12345678-9abc-4def-8123-456789abcdef'),
-      'orca_session_id:12345678-9abc-4def-8123-456789abcdef'
+      toOrcaSessionHandle('structured-agent-session-1d350b6d-5d52-4284-8a3b-38e6866ad5a2'),
+      'orca_session_id:1d350b6d-5d52-4284-8a3b-38e6866ad5a2'
     )
   })
   test('starts with ONLY fixed HR post (zero default business rooms or employees) and lets user add custom rooms', async () => {
@@ -476,5 +477,714 @@ describe('AI Company Studio worker', () => {
       await worker.deactivate()
       await rm(tmpRoot, { recursive: true, force: true })
     }
+  })
+
+  test('meeting and dock handoff overrides apply to one reply and preserve the seat workflow', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'orca-company-handoff-'))
+    const host = mockHost({
+      settings: { employeesRoot: root },
+      results: {
+        'workspace.list': {
+          workspaces: [{ id: 'demo', kind: 'folder', projectId: 'demo', name: '测试', path: root, hostId: 'local', branch: null }],
+          truncated: false
+        },
+        'project.list': { projects: [], truncated: false },
+        'workspace.readContext': null,
+        'statusBar.update': { ok: true }
+      }
+    })
+    const sessionId = 'orca_session_id:1d350b6d-5d52-4284-8a3b-38e6866ad5a2'
+    const nextSessionId = 'orca_session_id:2d350b6d-5d52-4284-8a3b-38e6866ad5a2'
+    const prompts: string[] = []
+    let reply = ''
+    let poll!: () => Promise<void>
+    const worker = await mountWorker({
+      deactivate: workerMod.deactivate,
+      default: async (orca) => {
+        const studio = await workerMod.activateStudio(orca, {
+          launchStudioChatViaCli: async ({ prompt }) => {
+            prompts.push(prompt)
+            return { delivered: true, sessionId: prompts.length === 1 ? sessionId : nextSessionId, detail: '新会话' }
+          },
+          sendToExistingSession: async (_, prompt) => {
+            prompts.push(prompt)
+            return { delivered: true, detail: '复用会话' }
+          },
+          fetchRunningAgentSessions: async () => [{
+            orcaSessionId: sessionId, agent: 'codex', state: reply ? 'done' : 'working',
+            lastAssistantMessage: reply, updatedAt: Date.now()
+          }]
+        })
+        poll = studio.pollWorkingSeats
+      }
+    }, { host })
+    try {
+      const dept = await worker.request('studio.addDepartment', { name: '研发部', accent: '#5b8cc9', rugTint: '#ebf2fa' })
+      const departmentId = dept.state.departments.find((d) => d.name === '研发部')!.id
+      const hire = (name: string, nextSeatId: string | null) => worker.request('studio.hireEmployee', {
+        name, departmentId, title: '工程师', roleId: 'custom', agent: 'codex', nextSeatId,
+        handoffPolicy: nextSeatId ? 'auto_handoff' : 'report_to_boss', soulPurpose: '交付任务', skills: [],
+        look: { outfitColor: '#7cb5ec', chairColor: '#74a8dc', hairColor: '#2e2c2f', hairStyle: 'bob', accessory: 'none' }
+      })
+      const qa = await hire('评测员', null)
+      const dev = await hire('程序员', qa.seatId)
+      const seatId = dev.seatId
+      const seat = dev.snapshot.state.seats.find((s) => s.id === seatId)!
+      const nextSeat = dev.snapshot.state.seats.find((s) => s.id === qa.seatId)!
+      const prompt = workerMod.buildDispatchPrompt({
+        seat, nextSeat, departmentName: '研发部', homeDir: root, taskTitle: '修改', prompt: '修复问题',
+        autoHandoffOverride: false
+      })
+      assert.ok(prompt.includes('本次仅向老板汇报'))
+      assert.ok(prompt.includes('严禁主动发消息或交接给下一棒同事'))
+      assert.ok(!prompt.includes(nextSeat.name))
+
+      const sent = await worker.request('studio.meetingSend', { prompt: '@程序员 修复问题', autoHandoff: false })
+      assert.equal(sent.delivered, true)
+      assert.equal(sent.snapshot.state.meetingFeed?.at(-1)?.autoHandoff, false)
+      assert.equal(sent.snapshot.state.seats.find((s) => s.id === seatId)?.pendingAutoHandoffOverride, false)
+      assert.ok(prompts[0].includes('已临时关闭自动交接'))
+      reply = '已修复问题'
+      await poll()
+      const after = await worker.request('studio.snapshot', {})
+      assert.equal(prompts.length, 1)
+      assert.equal(after.state.meetingFeed?.at(-1)?.kind, 'employee_report')
+      assert.equal(after.state.meetingFeed?.at(-1)?.unread, true)
+      assert.equal(after.state.meetingFeed?.at(-1)?.decisionState, 'pending')
+      assert.equal(after.state.seats.find((s) => s.id === seatId)?.pendingAutoHandoffOverride, null)
+      assert.equal(after.state.seats.find((s) => s.id === seatId)?.handoffPolicy, 'auto_handoff')
+
+      await worker.request('studio.updateSeat', { seatId, patch: { handoffPolicy: 'report_to_boss' } })
+      for (const autoHandoff of [false, true]) {
+        reply = ''
+        const sentTask = await worker.request('studio.dispatchTask', { seatId, prompt: '继续修改', autoHandoff })
+        assert.equal(sentTask.outcome.delivered, true)
+        assert.equal(sentTask.snapshot.state.seats.find((s) => s.id === seatId)?.pendingAutoHandoffOverride, autoHandoff)
+        assert.equal(sentTask.snapshot.state.meetingFeed?.at(-1)?.autoHandoff, autoHandoff)
+        assert.ok(prompts.at(-1)?.includes(autoHandoff ? '自动交接给下一棒同事「评测员」' : '本次仅向老板汇报'))
+        reply = autoHandoff ? '已完成，请评测' : '已修改，请老板确认'
+        await poll()
+        const snap = await worker.request('studio.snapshot', {})
+        assert.equal(snap.state.seats.find((s) => s.id === seatId)?.pendingAutoHandoffOverride, null)
+        assert.equal(snap.state.meetingFeed?.at(-1)?.kind, autoHandoff ? 'handoff' : 'employee_report')
+        if (autoHandoff) assert.equal(snap.state.seats.find((s) => s.id === qa.seatId)?.activeSessionId, nextSessionId)
+      }
+      assert.equal(prompts.length, 4)
+
+      // An omitted override must use the configured workflow again.
+      reply = ''
+      const followup = await worker.request('studio.dispatchTask', { seatId, prompt: '按默认策略完成' })
+      assert.equal(followup.snapshot.state.meetingFeed?.at(-1)?.autoHandoff, null)
+      assert.equal(followup.snapshot.state.seats.find((s) => s.id === seatId)?.pendingAutoHandoffOverride, null)
+      reply = '默认仅向老板汇报'
+      await poll()
+      assert.equal(prompts.length, 5)
+      assert.equal(worker.refusals.length, 0)
+    } finally {
+      await worker.deactivate()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('integrated meeting feed supports targeted sends, broadcast filtering, forwarding and read state', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'orca-company-meeting-'))
+    const host = mockHost({
+      settings: { companyName: '会议测试', employeesRoot: root },
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'project.list': { projects: [], truncated: false },
+        'workspace.readContext': null,
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker = await mountWorker(workerMod, { host })
+    try {
+      const dept = await worker.request('studio.addDepartment', { name: '业务部', accent: '#5b8cc9', rugTint: '#ebf2fa' })
+      const d = dept.state.departments.find((x) => x.name === '业务部')!.id
+      const hire = async (name: string) => worker.request('studio.hireEmployee', {
+        name, title: '工程师', roleId: 'custom', departmentId: d, agent: 'antigravity', handoffPolicy: 'report_to_boss', nextSeatId: null,
+        soulPurpose: '交付任务', look: { outfitColor: '#7cb5ec', chairColor: '#74a8dc', hairColor: '#2e2c2f', hairStyle: 'bob', accessory: 'none' }, skills: []
+      })
+      const a = await hire('甲')
+      const b = await hire('乙')
+      const sent = await worker.request('studio.meetingSend', { prompt: '@甲 @乙 请同步进度', targetSeatIds: [a.seatId, b.seatId] })
+      const firstBoss = sent.snapshot.state.meetingFeed?.find((m) => m.kind === 'boss')
+      assert.equal(firstBoss?.targetSeatIds?.length, 2)
+      assert.equal(firstBoss?.content, '@甲 @乙 请同步进度')
+      const broadcast = await worker.request('studio.meetingSend', { prompt: '@全员 站会同步' })
+      const broadcastMsg = broadcast.snapshot.state.meetingFeed?.filter((m) => m.kind === 'boss').at(-1)
+      assert.equal(broadcastMsg?.targetSeatIds?.includes(broadcast.snapshot.state.seats[0].id), false)
+      assert.equal(broadcastMsg?.targetSeatIds?.length, 2)
+      const forwarded = await worker.request('studio.meetingForward', { messageId: firstBoss?.id, fromSeatId: a.seatId, toSeatId: b.seatId, note: '请继续处理' })
+      assert.ok(forwarded.snapshot.state.meetingFeed?.some((m) => m.kind === 'handoff'))
+      const read = await worker.request('studio.meetingMarkRead', { all: true })
+      assert.equal(read.meetingUnreadCount, 0)
+      // Verify meetingFeed persists across subsequent studio.snapshot calls (regression test for loadState preservation)
+      const persistedSnap = await worker.request('studio.snapshot', { refreshCli: false })
+      assert.ok((persistedSnap.state.meetingFeed?.length ?? 0) >= 3)
+      // Verify studio.meetingSyncReports does not create duplicates when run repeatedly
+      const sync1 = await worker.request('studio.meetingSyncReports', undefined)
+      const sync2 = await worker.request('studio.meetingSyncReports', undefined)
+      assert.equal(sync2.addedCount, 0)
+      assert.equal(sync1.snapshot.state.meetingFeed?.length, sync2.snapshot.state.meetingFeed?.length)
+      assert.equal(worker.refusals.length, 0)
+    } finally {
+      await worker.deactivate()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('V5 项目隔离红线', () => {
+  async function fixture(kind: 'orca-bot' | 'studio-agent' = 'orca-bot', history = false, missingFolder = false) {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'studio-isolation-'))
+    const a = path.join(root, 'project-a')
+    const b = path.join(root, 'project-b')
+    const home = path.join(root, '.orca', 'bots', 'bot-10')
+    const employeesRoot = path.join(root, 'employees')
+    await Promise.all([a, b, home].map((dir) => mkdir(dir, { recursive: true })))
+    const A = workerMod.makeWorkspaceScopeKey(a)
+    const B = workerMod.makeWorkspaceScopeKey(b)
+    const workspaces = [
+      { id: 'folder:bot', name: '员工', path: home, projectId: 'bot', status: { state: 'working', unread: false, terminalCount: 1, lastActivityAt: 1 } },
+      { id: 'folder:external', name: '另一个官方 Bot', path: path.join(root, 'other-home'), projectId: 'other' },
+      { id: 'wsA', name: '项目甲', path: a, projectId: 'projA' },
+      { id: 'wsB', name: '项目乙', path: b, projectId: 'projB' }
+    ].map((w) => ({ ...w, kind: 'folder', hostId: 'local', branch: null }))
+    const seat = {
+      id: 'dev', name: '员工', title: '开发', roleId: 'dev', departmentId: 'dept', seatIndex: 0,
+      agent: 'codex', model: 'test-model', effort: 'high', projectId: 'projB', soulPurpose: '实现需求',
+      look: { outfitColor: '#321', hairStyle: 'bob' }, rules: [], handoffPolicy: 'auto_handoff', nextSeatId: 'qa'
+    }
+    const legacy = {
+      version: 1, activeProjectId: 'projA', companyName: '测试公司', updatedAt: 1,
+      departments: [{ id: 'dept', name: '研发', order: 1, capacity: 2 }],
+      seats: [
+        { ...seat, bindingKind: kind,
+          ...(kind === 'orca-bot' ? { botId: 'bot-id', botName: '员工', workspacePath: home,
+            workspaceId: missingFolder ? 'wrong' : 'folder:bot', activeSessionId: 'orca_session_id:shared-home' } : {}),
+          ...(history ? { lastReplyText: '原始汇报', lastReplyAt: 42, hasUnreadReply: true } : {}) },
+        { ...seat, bindingKind: 'studio-agent', id: 'qa', name: '质检', seatIndex: 1,
+          handoffPolicy: 'report_to_boss', nextSeatId: null, activeSessionId: history ? 'orca_session_id:old-qa' : null }
+      ],
+      runs: history ? [{ id: 'old-run', status: 'completed', steps: [] }] : [],
+      meetingFeed: history ? ['原始汇报', 'NO_REPLY'].map((content) => ({
+        id: content, content, seatId: 'dev', kind: 'employee_report', unread: true, createdAt: 42
+      })) : []
+    }
+    const host = mockHost({
+      capabilities: ['storage:own', 'settings:own', 'workspace:read', 'workspace:write', 'agent:read', 'agent:launch', 'notifications:show'],
+      settings: { employeesRoot },
+      storage: JSON.parse(JSON.stringify({ company_state_v1: legacy })),
+      results: {
+        'workspace.list': { workspaces, truncated: false },
+        'project.list': { projects: workspaces.map((w) => ({ id: w.projectId, name: w.name, path: w.path, kind: 'folder', hostId: 'local' })), truncated: false },
+        'workspace.readContext': { workspaceId: history ? 'wsB' : 'folder:bot', displayName: '员工', terminals: [], branch: '' },
+        'editor.open': { opened: true }, 'statusBar.update': { ok: true }
+      }
+    })
+    const launches: { worktreeSelector: string; prompt: string; id: string }[] = []
+    const sent: string[] = []
+    const opened: string[] = []
+    const rows: LiveAgentSessionRow[] = [
+      { orcaSessionId: 'shared-home', agent: 'codex', title: '员工', workspace: '员工',
+        lastAssistantMessage: '绝密主会话', state: 'working', updatedAt: Date.now() + 999999 }
+    ]
+    let poll!: () => Promise<void>
+    let forcedId = ''
+    const start = (targetHost = host) => mountWorker({
+      deactivate: workerMod.deactivate,
+      default: async (orca) => {
+        const studio = await workerMod.activateStudio(orca, {
+          launchStudioChatViaCli: async ({ worktreeSelector, prompt }) => {
+            const id = forcedId || 'orca_session_id:scoped-' + launches.length
+            launches.push({ id, prompt, worktreeSelector })
+            rows.push({ orcaSessionId: id, agent: 'codex', state: 'working', title: '员工', updatedAt: Date.now() })
+            return { delivered: true, detail: 'ok', sessionId: id }
+          },
+          sendToExistingSession: async (id) => {
+            sent.push(id)
+            return { delivered: true, detail: 'ok' }
+          },
+          fetchWorktreePs: async () => [{
+            displayName: '另一个官方 Bot', path: path.join(root, 'other-home'),
+            worktreeId: 'folder:external', addressWorktree: 'folder:external', botHome: true
+          }],
+          fetchRunningAgentSessions: async () => rows.map((row) => ({ ...row })),
+          openOfficialBotChat: async (_, id) => {
+            opened.push(String(id))
+            return { opened: true, message: 'ok' }
+          },
+          fetchOfficialBotChatBySessionId: async () => ({
+            id: 'shared-home', title: '员工', home: true, lastAsked: null,
+            lastSaid: '绝密主会话', closed: false, lastActivityAt: Date.now() + 999999
+          })
+        })
+        poll = studio.pollWorkingSeats
+      }
+    }, { host: targetHost })
+    const worker = await start()
+    const snap = (scopeKey: string) => worker.request('studio.snapshot', { scopeKey })
+    const dispatch = (scopeKey: string, autoHandoff = false) => worker.request('studio.dispatchTask', {
+      scopeKey, seatId: 'dev', prompt: scopeKey === A ? '甲的需求' : '乙的需求', autoHandoff
+    })
+    function finish(id: string, text: string) {
+      Object.assign(rows.find((s) => s.orcaSessionId === id)!, {
+        state: 'done', updatedAt: Date.now(), lastAssistantMessage: text
+      })
+    }
+    const stored = () => host.data().storage.company_state_v1 as CompanyState
+    const close = async () => {
+      await worker.deactivate()
+      await rm(root, { recursive: true, force: true })
+    }
+    return { a, b, A, B, home, root, worker, host, snap, dispatch, finish, launches, sent, opened,
+      start, stored, close, poll: () => poll(), force: (id: string) => { forcedId = id } }
+  }
+
+  for (const kind of ['orca-bot', 'studio-agent'] as const) {
+    test(kind + ' 同员工双项目并发、精确轮询、单次交接与续聊互不干扰', async () => {
+      const f = await fixture(kind)
+      try {
+        const { A, B, worker } = f
+        const [first, second] = await Promise.all([f.dispatch(A, true), f.dispatch(B, false)])
+        const idA = first.outcome.sessionId!
+        const idB = second.outcome.sessionId!
+        assert.ok(idA && idB)
+        assert.notEqual(idA, idB)
+        assert.deepEqual(f.sent, [])
+        assert.equal(f.launches.length, 2)
+        for (const [id, key, dir, forbidden] of [[idA, A, f.a, f.b], [idB, B, f.b, f.a]]) {
+          const launch = f.launches.find((row) => row.id === id)!
+          assert.equal(launch.worktreeSelector, kind === 'orca-bot' ? 'folder:bot' : 'path:' + dir)
+          assert.ok(launch.prompt.includes('⚠️ 项目隔离红线'))
+          assert.ok(launch.prompt.includes(key) && launch.prompt.includes('项目根目录：' + dir))
+          assert.ok(!launch.prompt.includes('项目根目录：' + f.home) && !launch.prompt.includes(forbidden))
+          assert.ok(launch.prompt.includes('严禁写入共享 MEMORY.md'))
+        }
+        const before = await f.snap(A)
+        assert.deepEqual(before.liveSeats.find((l) => l.seat.id === 'dev')?.busyInOtherScopes, ['项目乙'])
+        assert.equal(before.state.scopes, undefined)
+        assert.equal(f.stored().seats.find((s) => s.id === 'dev')?.activeSessionId, undefined)
+        f.finish(idB, '乙的私有输出')
+        const prevPosts = worker.posts.length
+        await f.poll()
+        const postKeys = worker.posts.slice(prevPosts).map((p) => (p.payload as { scopeKey: string }).scopeKey)
+        assert.deepEqual(postKeys, [B])
+        const sa = await f.snap(A)
+        const sb = await f.snap(B)
+        assert.equal(sa.meetingUnreadCount, 0)
+        assert.equal(sb.meetingUnreadCount, 1)
+        assert.equal(sb.liveSeats.find((l) => l.seat.id === 'dev')?.lastOutputFull, '乙的私有输出')
+        assert.equal(sb.state.meetingFeed?.at(-1)?.scopeKey, B)
+        assert.equal(sa.liveSeats.find((l) => l.seat.id === 'dev')?.lastOutputFull, null)
+        assert.ok(!JSON.stringify(sa).includes('乙的私有输出'))
+        assert.ok(!JSON.stringify(sa).includes('绝密主会话'))
+        const output = await worker.request('studio.readEmployeeOutput', { scopeKey: A, seatId: 'dev' })
+        assert.equal(output.ok, false)
+        assert.equal((await worker.request('studio.meetingSyncReports', { scopeKey: A })).addedCount, 0)
+        f.finish(idA, '甲的私有输出')
+        await f.poll()
+        const after = await f.snap(A)
+        assert.equal(after.meetingUnreadCount, 1)
+        assert.equal(after.state.meetingFeed?.at(-1)?.kind, 'handoff')
+        assert.ok(after.state.meetingFeed?.every((msg) => msg.scopeKey === A))
+        assert.equal(f.launches[2].worktreeSelector, 'path:' + f.a)
+        assert.ok(f.launches[2].prompt.includes('甲的私有输出') && !f.launches[2].prompt.includes('乙的私有输出'))
+        const unchanged = await f.snap(B)
+        assert.deepEqual(unchanged.state, sb.state)
+        assert.equal(unchanged.companyRevision, before.companyRevision)
+        await f.dispatch(B)
+        assert.deepEqual(f.sent, [idB])
+      } finally { await f.close() }
+    })
+  }
+
+  test('文件、图片与同一员工的两份项目记忆物理隔离，全局记忆保持原样', async () => {
+    const f = await fixture()
+    try {
+      const { worker, A, B } = f
+      await worker.request('studio.saveEmployeeMemory', { seatId: 'dev', target: 'global', memoryMd: '通用规范' })
+      const paths = []
+      for (const [scopeKey, dir, label] of [[A, f.a, '甲'], [B, f.b, '乙']]) {
+        await writeFile(path.join(dir, label + '-target.ts'), label, 'utf8')
+        const files = await worker.request('studio.searchWorkspaceFiles', { scopeKey, seatId: 'dev', query: 'target' })
+        assert.equal(files.rootPath, dir)
+        assert.deepEqual(files.files.map((x) => x.name), [label + '-target.ts'])
+        const image = await worker.request('studio.saveAttachment', {
+          scopeKey, dataBase64: 'aW1hZ2U=', mimeType: 'image/png', fileName: '图.png'
+        })
+        assert.equal(path.dirname(image.absPath), path.join(dir, '.orca', 'studio-attachments'))
+        assert.equal(await readFile(image.absPath, 'utf8'), 'image')
+        await assert.rejects(worker.request('studio.dispatchTask', {
+          scopeKey: scopeKey === A ? B : A, seatId: 'dev', prompt: '跨项目图片', attachments: [image]
+        }), /其他项目的附件/)
+        await worker.request('studio.saveEmployeeMemory', { scopeKey, seatId: 'dev', target: 'project', memoryMd: label + '的长期记忆' })
+        const data = await worker.request('studio.readEmployeeMemory', { scopeKey, seatId: 'dev' })
+        assert.equal(data.memoryMd.trim(), '通用规范')
+        assert.equal(data.projectMemoryMd, label + '的长期记忆')
+        assert.equal(path.dirname(data.projectMemoryPath!), path.join(f.home, 'memory', 'projects'))
+        paths.push(data.projectMemoryPath!)
+      }
+      assert.notEqual(paths[0], paths[1])
+      assert.equal(await readFile(paths[0], 'utf8'), '甲的长期记忆')
+      assert.equal(await readFile(paths[1], 'utf8'), '乙的长期记忆')
+      await f.dispatch(A)
+      assert.ok(f.launches[0].prompt.includes('甲的长期记忆') && !f.launches[0].prompt.includes('乙的长期记忆'))
+      assert.equal((await readFile(path.join(f.home, 'MEMORY.md'), 'utf8')).trim(), '通用规范')
+    } finally { await f.close() }
+  })
+
+  test('忽略焦点 Bot Home，兼容 v1 大厅并按指定工作区升级 v2 锚点', async () => {
+    const f = await fixture()
+    try {
+      const { A, B, worker, host } = f
+      const resolved = await worker.request('studio.resolveScope', { followFocusedWorkspace: true })
+      assert.equal(resolved.scopeKey, A)
+      const snap = await worker.request('studio.snapshot', { scopeHint: { workspace: '项目乙' } })
+      assert.equal(snap.scopeKey, B)
+      assert.equal(snap.projects.length, 2)
+      assert.equal(snap.liveSeats.find((l) => l.seat.id === 'dev')?.liveStatus, 'idle')
+      assert.equal((await worker.request('studio.openHall', { workspaceId: 'folder:bot' })).opened, false)
+      const opened = await worker.request('studio.openHall', {})
+      assert.equal(opened.opened, true, opened.message)
+      const hall = path.join(f.b, '.orca', 'company-hall.company-studio.json')
+      await mkdir(path.dirname(hall), { recursive: true })
+      await writeFile(hall, JSON.stringify({ schema: 'company-studio/v1', workspace: '项目乙' }), 'utf8')
+      await worker.request('studio.openHall', { scopeKey: B })
+      const anchor = JSON.parse(await readFile(hall, 'utf8'))
+      assert.equal(anchor.schema, 'company-studio/v2')
+      assert.equal(anchor.scopeKey, B)
+      assert.equal(anchor.workspacePath, f.b)
+      assert.deepEqual(host.callsOf('editor.open').map((x) => (x as {workspaceId: string}).workspaceId), ['wsA', 'wsB'])
+      assert.equal((await worker.request('studio.snapshot', { scopeHint: anchor })).scopeKey, B)
+      await assert.rejects(f.snap(workerMod.makeWorkspaceScopeKey(f.home)), /Bot Home/)
+      assert.equal(workerMod.makeWorkspaceScopeKey(f.a + path.sep), A)
+      assert.equal((await worker.request('studio.resolveScope', {
+        scopeHint: { workspacePath: path.join(f.root, 'unlisted') }
+      })).scopeKey, workerMod.makeWorkspaceScopeKey(path.join(f.root, 'unlisted')))
+    } finally { await f.close() }
+  })
+
+  test('V1 无损迁移且重启幂等，清除官方 Home 句柄并保留独立员工会话', async () => {
+    const f = await fixture('orca-bot', true)
+    try {
+      const state = f.stored()
+      assert.equal(state.version, 2)
+      assert.equal(state.companyRevision, 1)
+      const dev = state.seats.find((s) => s.id === 'dev')!
+      assert.equal(dev.botHomePath, f.home)
+      assert.equal(dev.botFolderWorkspaceId, 'folder:bot')
+      assert.equal(dev.workspacePath, undefined)
+      assert.equal(dev.projectId, undefined)
+      const scope = state.scopes![f.A]
+      assert.equal(scope.seatRuntime.dev.sessionId, null)
+      assert.equal(scope.seatRuntime.dev.lastReplyText, '原始汇报')
+      assert.equal(scope.seatRuntime.qa.sessionId, 'orca_session_id:old-qa')
+      assert.deepEqual(scope.meetingFeed.map((m) => m.content), ['原始汇报'])
+      assert.equal(scope.meetingFeed[0].scopeKey, f.A)
+      assert.equal(scope.runs[0].id, 'old-run')
+      assert.equal((await f.snap(f.B)).state.runs.length, 0)
+      assert.equal((await f.snap(f.B)).meetingUnreadCount, 0)
+      const prior = f.stored()
+      await f.worker.deactivate()
+      const again = await f.start()
+      try {
+        assert.deepEqual(f.stored(), prior)
+        assert.equal((await again.request('studio.snapshot', { scopeKey: f.A })).meetingUnreadCount, 1)
+      } finally { await again.deactivate() }
+    } finally { await rm(f.root, { recursive: true, force: true }) }
+  })
+
+  test('无会话时不能误开，跨作用域 UUID 复用被拒绝，官方 Bot 只打开指定对话', async () => {
+    const f = await fixture()
+    try {
+      const { worker, A, B } = f
+      const first = await f.dispatch(A)
+      const id = first.outcome.sessionId!
+      assert.equal((await worker.request('studio.openEmployeeChat', { scopeKey: B, seatId: 'dev' })).opened, false)
+      await worker.request('studio.openEmployeeChat', { scopeKey: A, seatId: 'dev' })
+      assert.deepEqual(f.opened, [id])
+      f.force('structured-agent-session-' + normalizeSessionUuid(id) + ':suffix')
+      const second = await f.dispatch(B)
+      assert.equal(second.outcome.delivered, false)
+      assert.equal(f.stored().scopes![B].seatRuntime.dev.sessionId, null)
+      assert.ok(worker.logs.some((line) => line.includes('拒绝跨作用域')))
+      const changed = await worker.request('studio.saveCompanyName', { scopeKey: B, companyName: '新公司' })
+      assert.equal(changed.companyRevision, first.snapshot.companyRevision + 1)
+      assert.equal((await f.snap(A)).state.companyName, '新公司')
+    } finally { await f.close() }
+  })
+
+  test('缺少 Bot folder 时强制拒绝，绝不调用共享 Home 或启动普通项目会话', async () => {
+    const f = await fixture('orca-bot', false, true)
+    try {
+      const result = await f.dispatch(f.A)
+      assert.equal(result.outcome.delivered, false)
+      assert.match(result.outcome.detail, /拒绝回退/)
+      const bridge = await dispatchToOfficialBotScoped({
+        botName: '员工', botFolderWorkspaceId: null, subject: '工作', body: '测试',
+        launchFn: async () => assert.fail('unexpected launch'), sendFn: async () => assert.fail('unexpected send')
+      })
+      assert.equal(bridge.delivered, false)
+      assert.equal(f.launches.length + f.sent.length, 0)
+    } finally { await f.close() }
+  })
+
+  test('相同 UUID 的历史冲突保留最早归属并清空冲突方，隔离独立工作树', async () => {
+    const f = await fixture()
+    try {
+      await f.dispatch(f.A)
+      await f.dispatch(f.B)
+      const stored = f.stored()
+      const a = stored.scopes![f.A].seatRuntime.dev
+      const b = stored.scopes![f.B].seatRuntime.dev
+      a.sessionCreatedAt = 200
+      b.sessionCreatedAt = 100
+      a.sessionId = b.sessionId
+      a.lastReplyText = '冲突记录'
+      await f.worker.deactivate()
+      const host = mockHost({
+        settings: { employeesRoot: path.join(f.root, 'employees') },
+        storage: JSON.parse(JSON.stringify({ company_state_v1: stored })),
+        results: {
+          'workspace.list': { workspaces: [f.a, f.b].map((dir, idx) => ({
+            id: 'worktree' + idx, name: '同名', path: dir, projectId: 'same-repo',
+            kind: 'worktree', hostId: 'local', branch: 'branch' + idx
+          })), truncated: false },
+          'project.list': { projects: [], truncated: false }, 'workspace.readContext': null,
+          'statusBar.update': { ok: true }
+        }
+      })
+      const next = await f.start(host)
+      try {
+        const snap = await next.request('studio.snapshot', { scopeKey: f.A })
+        assert.equal(snap.activeScope.projectId, 'same-repo')
+        assert.equal(snap.liveSeats.find((l) => l.seat.id === 'dev')?.scopedSessionId, null)
+        assert.ok(!JSON.stringify(snap).includes('冲突记录'))
+        const other = await next.request('studio.snapshot', { scopeKey: f.B })
+        assert.equal(other.liveSeats.find((l) => l.seat.id === 'dev')?.scopedSessionId, b.sessionId)
+        assert.notEqual(buildProjectMemorySlug(f.A, '同名'), buildProjectMemorySlug(f.B, '同名'))
+        assert.ok(next.logs.some((line) => line.includes('拒绝跨作用域')))
+      } finally { await next.deactivate() }
+    } finally { await rm(f.root, { recursive: true, force: true }) }
+  })
+
+  test('安人事的组织变更全公司可见，回执和语音只归属源项目', async () => {
+    const f = await fixture()
+    try {
+      const { A, B, worker } = f
+      for (const scopeKey of [A, B]) {
+        const res = await worker.request('studio.delegateToSteward', { scopeKey, instruction: '增加隔间' })
+        assert.ok(res.outcome.delivered)
+        const launch = f.launches.at(-1)!
+        assert.ok(launch.prompt.includes('项目隔离红线') && launch.prompt.includes(scopeKey))
+      }
+      const actions = path.join(f.root, 'employees', '安人事', 'hr-projects', buildProjectMemorySlug(A), 'hr-actions')
+      await writeFile(path.join(actions, 'hire.json'), JSON.stringify({ type: 'add_department', name: '运营组' }), 'utf8')
+      const sb = await f.snap(B)
+      assert.ok(sb.state.departments.some((d) => d.name === '运营组'))
+      assert.equal(sb.state.meetingFeed?.length, 0)
+      assert.equal((await f.snap(A)).state.meetingFeed?.at(-1)?.kind, 'system')
+      await worker.request('studio.voiceStart', { scopeKey: A })
+      assert.equal((await worker.request('studio.voiceStop', { scopeKey: B })).ok, false)
+      assert.equal((await worker.request('studio.voiceStop', { scopeKey: A })).ok, true)
+    } finally { await f.close() }
+  })
+
+  test('V5.1 派活首行自动带 [项目名] 前缀、严禁私下跨 Bot 串聊并返回会话短指纹', async () => {
+    const f = await fixture('orca-bot')
+    try {
+      const { A, B } = f
+      const rA = await f.dispatch(A, false)
+      const rB = await f.dispatch(B, false)
+      assert.equal(rA.outcome.delivered, true)
+      assert.equal(rB.outcome.delivered, true)
+      const firstLineA = f.launches[0].prompt.split(/\r?\n/)[0]
+      const firstLineB = f.launches[1].prompt.split(/\r?\n/)[0]
+      assert.ok(firstLineA.startsWith('[项目甲]'), `expected [项目甲] prefix, got: ${firstLineA}`)
+      assert.ok(firstLineB.startsWith('[项目乙]'), `expected [项目乙] prefix, got: ${firstLineB}`)
+      assert.ok(f.launches[0].prompt.includes('严禁私下调用 `orca orchestration send --to bot:...`'))
+      assert.ok(f.launches[0].prompt.includes('标题必须以 [项目甲] 开头'))
+      const liveA = (await f.snap(A)).liveSeats.find((s) => s.seat.id === 'dev')
+      const liveB = (await f.snap(B)).liveSeats.find((s) => s.seat.id === 'dev')
+      assert.ok(liveA?.scopedSessionShortId && liveA.scopedSessionShortId.length === 6)
+      assert.ok(liveB?.scopedSessionShortId && liveB.scopedSessionShortId.length === 6)
+      assert.notEqual(liveA?.scopedSessionShortId, liveB?.scopedSessionShortId)
+    } finally { await f.close() }
+  })
+
+  test('V5.1 项目专属规则与全公司通用规则完全隔离，并支持一键互转', async () => {
+    const f = await fixture('orca-bot')
+    try {
+      const { A, B, worker } = f
+      // Add a project-only rule in Project A and a global rule
+      const projRule = await worker.request('studio.delegateToSteward', {
+        scopeKey: A,
+        targetSeatId: 'dev',
+        instruction: '仅项目甲生效：小游戏包体严禁超过 4MB',
+        mode: 'quick_rule',
+        ruleScope: 'project'
+      })
+      assert.equal(projRule.outcome.delivered, true)
+      const globalRule = await worker.request('studio.delegateToSteward', {
+        scopeKey: A,
+        targetSeatId: 'dev',
+        instruction: '通用规范：所有接口必须写单元测试',
+        mode: 'quick_rule',
+        ruleScope: 'global'
+      })
+      assert.equal(globalRule.outcome.delivered, true)
+
+      // Project A sees both rules; Project B sees ONLY the global rule; shared SOUL.md has ONLY global rule
+      const seatA = (await f.snap(A)).liveSeats.find((s) => s.seat.id === 'dev')!
+      const seatB = (await f.snap(B)).liveSeats.find((s) => s.seat.id === 'dev')!
+      assert.equal(seatA.seat.rules?.length, 2)
+      assert.equal(seatB.seat.rules?.length, 1)
+      assert.equal(seatB.seat.rules?.[0].ruleScope, 'global')
+      const soul = await readFile(path.join(f.home, 'SOUL.md'), 'utf8')
+      assert.ok(soul.includes('所有接口必须写单元测试'))
+      assert.ok(!soul.includes('小游戏包体严禁超过 4MB'))
+
+      // Dispatch in A vs B verifies prompt injection isolation
+      await f.dispatch(A, false)
+      await f.dispatch(B, false)
+      assert.ok(f.launches[0].prompt.includes('小游戏包体严禁超过 4MB'))
+      assert.ok(f.launches[0].prompt.includes('所有接口必须写单元测试'))
+      assert.ok(!f.launches[1].prompt.includes('小游戏包体严禁超过 4MB'))
+      assert.ok(f.launches[1].prompt.includes('所有接口必须写单元测试'))
+
+      // Move the project rule from A -> global, now B sees it too; then move back to project
+      const pRuleId = seatA.seat.rules!.find((r) => r.ruleScope === 'project')!.id
+      await worker.request('studio.moveRuleScope', {
+        scopeKey: A, seatId: 'dev', ruleId: pRuleId, targetScope: 'global'
+      })
+      assert.equal((await f.snap(B)).liveSeats.find((s) => s.seat.id === 'dev')?.seat.rules?.length, 2)
+      await worker.request('studio.moveRuleScope', {
+        scopeKey: A, seatId: 'dev', ruleId: pRuleId, targetScope: 'project'
+      })
+      assert.equal((await f.snap(B)).liveSeats.find((s) => s.seat.id === 'dev')?.seat.rules?.length, 1)
+    } finally { await f.close() }
+  })
+
+  test('V5.1 自动检测并一键将混入共享 MEMORY.md 的项目记录移入项目专属记忆', async () => {
+    const f = await fixture('orca-bot')
+    try {
+      const { A, B, worker } = f
+      await worker.request('studio.saveEmployeeMemory', {
+        scopeKey: A,
+        seatId: 'dev',
+        target: 'global',
+        memoryMd: [
+          '# 程序员 长期记忆',
+          '- 通用偏好：偏好严格 TypeScript 类型检查',
+          `- [项目甲] 战斗模块主循环在 ${f.a}\\src\\battle.ts`,
+          `- 路径备注：${f.a}/config.json 不要提交本地密钥`
+        ].join('\n')
+      })
+
+      const memA = await worker.request('studio.readEmployeeMemory', { scopeKey: A, seatId: 'dev' })
+      assert.equal(memA.suspectedGlobalLeakLines?.length, 2)
+      const memB = await worker.request('studio.readEmployeeMemory', { scopeKey: B, seatId: 'dev' })
+      assert.equal(memB.suspectedGlobalLeakLines?.length, 0)
+
+      const moved = await worker.request('studio.moveMemoryLeaksToProject', { scopeKey: A, seatId: 'dev' })
+      assert.equal(moved.movedCount, 2)
+      assert.equal(moved.memory.suspectedGlobalLeakLines?.length, 0)
+      assert.ok(moved.memory.memoryMd.includes('偏好严格 TypeScript 类型检查'))
+      assert.ok(!moved.memory.memoryMd.includes('battle.ts'))
+      assert.ok(moved.memory.projectMemoryMd?.includes('battle.ts'))
+      assert.ok(moved.memory.projectMemoryMd?.includes('config.json'))
+    } finally { await f.close() }
+  })
+
+  test('V5.1 仅重置当前项目会话与清理已失效项目作用域，不影响其他项目', async () => {
+    const f = await fixture('orca-bot')
+    try {
+      const { A, B, worker } = f
+      const rA = await f.dispatch(A, false)
+      const rB = await f.dispatch(B, false)
+      const sidB = rB.outcome.sessionId
+      assert.ok(rA.outcome.sessionId && sidB)
+
+      // Save project A memory before reset
+      await worker.request('studio.saveEmployeeMemory', {
+        scopeKey: A, seatId: 'dev', target: 'project', memoryMd: '# 甲记忆\n- 保留架构约定\n'
+      })
+
+      // Reset ONLY project A sessions
+      const resetRes = await worker.request('studio.resetScopeSessions', { scopeKey: A })
+      assert.equal(resetRes.resetCount, 1)
+      assert.equal(resetRes.snapshot.liveSeats.find((s) => s.seat.id === 'dev')?.scopedSessionId, null)
+      // Project A's meetingFeed and project memory remain preserved
+      assert.ok((resetRes.snapshot.state.meetingFeed?.length ?? 0) >= 1)
+      const memAfterReset = await worker.request('studio.readEmployeeMemory', { scopeKey: A, seatId: 'dev' })
+      assert.ok(memAfterReset.projectMemoryMd?.includes('保留架构约定'))
+      // Project B's session is 100% untouched!
+      assert.equal((await f.snap(B)).liveSeats.find((s) => s.seat.id === 'dev')?.scopedSessionId, sidB)
+
+      // Add a ghost scope whose folder is deleted from disk, then prune it
+      const ghostDir = path.join(f.root, 'deleted-old-project')
+      await mkdir(ghostDir, { recursive: true })
+      const ghostMeta = await worker.request('studio.resolveScope', {
+        scopeHint: { workspacePath: ghostDir, workspaceName: '已删项目' }
+      })
+      assert.ok(f.stored().scopes![ghostMeta.scopeKey])
+      await rm(ghostDir, { recursive: true, force: true })
+
+      const beforePrune = await f.snap(A)
+      assert.ok(beforePrune.scopes.some((s) => s.scopeKey === ghostMeta.scopeKey && s.pathMissing))
+
+      const pruned = await worker.request('studio.pruneMissingScopes', { scopeKey: A })
+      assert.equal(pruned.removedCount, 1)
+      assert.deepEqual(pruned.removedNames, ['已删项目'])
+      assert.equal(f.stored().scopes![ghostMeta.scopeKey], undefined)
+      assert.ok(f.stored().scopes![A])
+      assert.ok(f.stored().scopes![B])
+    } finally { await f.close() }
+  })
+
+  test('V5.1 已读回归待命、默认不显示交接绿线、仅在真实交接执行中显示对应连线', async () => {
+    const f = await fixture('orca-bot')
+    try {
+      const { A, worker } = f
+      // Idle office: zero active handoff arcs, everyone shows 待命
+      const initSnap = await f.snap(A)
+      assert.equal(initSnap.activeHandoffs?.length ?? 0, 0)
+      assert.equal(initSnap.liveSeats.find((s) => s.seat.id === 'dev')?.liveBubbleText, '待命')
+
+      // Direct boss task with autoHandoff enabled + reply -> dev unread shows 已回复 · 点看, and qa starts via handoff
+      const d = await f.dispatch(A, true)
+      assert.equal((await f.snap(A)).activeHandoffs?.length ?? 0, 0)
+      f.finish(d.outcome.sessionId!, '已修复完成')
+      await f.poll()
+      const unreadSnap = await f.snap(A)
+      assert.equal(unreadSnap.liveSeats.find((s) => s.seat.id === 'dev')?.liveStatus, 'replied')
+      assert.equal(unreadSnap.liveSeats.find((s) => s.seat.id === 'dev')?.liveBubbleText, '已回复 · 点看')
+      // Because dev handed off to qa, qa is now working via handoff!
+      assert.deepEqual(
+        unreadSnap.activeHandoffs?.map((h) => [h.fromSeatId, h.toSeatId]),
+        [['dev', 'qa']]
+      )
+
+      // Mark dev read -> dev returns immediately to 待命 (never stuck on 已完成 · 点看)
+      const afterReadDev = await worker.request('studio.markReplyRead', { scopeKey: A, seatId: 'dev' })
+      assert.equal(afterReadDev.liveSeats.find((s) => s.seat.id === 'dev')?.liveStatus, 'idle')
+      assert.equal(afterReadDev.liveSeats.find((s) => s.seat.id === 'dev')?.liveBubbleText, '待命')
+      // qa is still working on dev's handoff -> green line dev -> qa stays visible!
+      assert.deepEqual(
+        afterReadDev.activeHandoffs?.map((h) => [h.fromSeatId, h.toSeatId]),
+        [['dev', 'qa']]
+      )
+
+      // qa finishes and boss marks all read -> qa returns to 待命 and activeHandoffs returns to []!
+      const qaSid = afterReadDev.liveSeats.find((s) => s.seat.id === 'qa')?.scopedSessionId!
+      f.finish(qaSid, '测试全部通过')
+      await f.poll()
+      const afterReadAll = await worker.request('studio.meetingMarkRead', { scopeKey: A, all: true })
+      assert.equal(afterReadAll.liveSeats.find((s) => s.seat.id === 'qa')?.liveStatus, 'idle')
+      assert.equal(afterReadAll.liveSeats.find((s) => s.seat.id === 'qa')?.liveBubbleText, '待命')
+      assert.equal(afterReadAll.activeHandoffs?.length ?? 0, 0)
+    } finally { await f.close() }
   })
 })

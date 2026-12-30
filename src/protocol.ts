@@ -30,6 +30,7 @@ export type EmployeeRule = {
   enabled: boolean
   installedBy: string
   createdAt: number
+  ruleScope?: 'global' | 'project'
 }
 
 export type EmployeeBindingKind = 'orca-bot' | 'studio-agent'
@@ -41,19 +42,22 @@ export type EmployeeSeat = {
   botId?: string
   /** Official Orca Bot Name when bindingKind === 'orca-bot' */
   botName?: string
-  /** Workspace path for standalone studio employee OR real on-disk Bot folder */
+  botHomePath?: string | null
+  botFolderWorkspaceId?: string | null
+  /** Standalone employee home, also read during V1 migration. */
   workspacePath?: string
   /** Active Orca workspaceId if bound */
   workspaceId?: string
   /** Active Orca Chat session handle (orca_session_id:...) for follow-up sends & reading output */
   activeSessionId?: string | null
-  /** Bound code project id (optional, for PM/Dev reading code) */
+  /** Deprecated V1 field. Never used for routing. */
   projectId?: string | null
   rules?: EmployeeRule[]
   hasUnreadReply?: boolean
   lastReplyText?: string | null
   lastReplyAt?: number | null
   lastAutoHandoffAt?: number | null
+  pendingAutoHandoffOverride?: boolean | null
   /** Marks that legacy ~/.orca/company-studio/employees/<name> skills/rules were migrated to official Bot home */
   migratedLegacyToBot?: boolean | number
   name: string
@@ -103,14 +107,109 @@ export type WorkflowRun = {
   steps: WorkflowStep[]
 }
 
+export type ProjectScopeMeta = {
+  scopeKey: string
+  projectId: string | null
+  workspaceId: string | null
+  workspaceName: string
+  workspacePath: string
+  kind?: 'git' | 'folder' | 'worktree' | 'unknown'
+}
+
+export type ScopeHint = {
+  scopeKey?: string | null
+  projectId?: string | null
+  workspaceId?: string | null
+  workspaceName?: string | null
+  workspace?: string | null
+  workspacePath?: string | null
+}
+
+export type ScopedSeatRuntime = {
+  sessionId: string | null
+  sessionCreatedAt?: number | null
+  lastReplyText: string | null
+  lastReplyAt: number | null
+  hasUnreadReply: boolean
+  lastAutoHandoffAt: number | null
+  pendingAutoHandoffOverride: boolean | null
+  activeHandoffFromSeatId?: string | null
+  lastDispatchedAt?: number | null
+}
+
+export type ActiveHandoffLink = {
+  fromSeatId: string
+  toSeatId: string
+  policy: HandoffPolicy
+}
+
+export type ProjectScopeState = {
+  meta: ProjectScopeMeta
+  meetingFeed: MeetingMessage[]
+  runs: WorkflowRun[]
+  seatRuntime: Record<string, ScopedSeatRuntime>
+  seatRules?: Record<string, EmployeeRule[]>
+  updatedAt: number
+}
+
+export type ScopeSummary = {
+  scopeKey: string
+  projectId: string | null
+  workspaceId: string | null
+  workspaceName: string
+  workspacePath: string
+  unreadCount: number
+  workingCount: number
+  messageCount: number
+  pathMissing?: boolean
+}
+
+export type ScopeInput = {
+  scopeKey?: string | null
+  scopeHint?: ScopeHint | null
+  followFocusedWorkspace?: boolean
+}
+
 export type CompanyState = {
-  version: 1
+  version: 1 | 2
+  companyRevision?: number
+  scopes?: Record<string, ProjectScopeState>
+  lastHrDispatchScopeKey?: string | null
   companyName: string
   activeProjectId?: string | null
   departments: Department[]
   seats: EmployeeSeat[]
   runs: WorkflowRun[]
+  meetingFeed?: MeetingMessage[]
   updatedAt: number
+}
+
+export type MeetingMessageKind = 'boss' | 'employee_report' | 'handoff' | 'system'
+
+export type MeetingMessage = {
+  scopeKey?: string | null
+  id: string
+  kind: MeetingMessageKind
+  createdAt: number
+  seatId?: string | null
+  authorName: string
+  authorTitle?: string
+  authorColor?: string
+  departmentName?: string
+  isOfficialBot?: boolean
+  modelLabel?: string
+  targetSeatIds?: string[]
+  targetNames?: string[]
+  autoHandoff?: boolean | null
+  content: string
+  dedupKey?: string
+  quoteMessageId?: string | null
+  quoteAuthorName?: string | null
+  quotePreview?: string | null
+  attachments?: { name: string; absPath: string }[]
+  unread?: boolean
+  decisionState?: 'pending' | 'replied' | 'forwarded' | 'acknowledged' | 'rejected'
+  projectName?: string | null
 }
 
 export type OfficialBotInfo = {
@@ -133,6 +232,11 @@ export type EmployeeMemoryFile = {
 }
 
 export type EmployeeMemoryData = {
+  scopeKey?: string | null
+  projectName?: string | null
+  projectMemoryPath?: string | null
+  projectMemoryMd?: string
+  suspectedGlobalLeakLines?: string[]
   seatId: string
   seatName: string
   homeDir: string
@@ -167,6 +271,10 @@ export type ProjectSummary = {
 export type LiveSeatStatus = 'working' | 'replied' | 'approval' | 'done' | 'meta' | 'idle'
 
 export type LiveSeatView = {
+  busyInOtherScopes?: string[]
+  hasProjectMemory?: boolean
+  scopedSessionId?: string | null
+  scopedSessionShortId?: string | null
   seat: EmployeeSeat
   department: Department
   liveStatus: LiveSeatStatus
@@ -206,6 +314,11 @@ export type SkillInstallSpec = {
 }
 
 export type StudioSnapshot = {
+  scopeKey: string
+  activeScope: ProjectScopeMeta
+  scopes: ScopeSummary[]
+  activeHandoffs?: ActiveHandoffLink[]
+  companyRevision: number
   state: CompanyState
   liveSeats: LiveSeatView[]
   officialBots: OfficialBotInfo[]
@@ -216,6 +329,7 @@ export type StudioSnapshot = {
   cliAvailable: boolean
   cliExecutable: string
   cliWarning: string | null
+  meetingUnreadCount: number
 }
 
 export type DispatchOutcome = {
@@ -241,35 +355,34 @@ export type WorkspaceFileItem = {
 
 declare module 'orca' {
   interface PluginRequests {
-    'studio.snapshot': { input: { refreshCli?: boolean } | undefined; output: StudioSnapshot }
-    'studio.openHall': { input: undefined; output: { opened: boolean; message: string } }
-    'studio.saveCompanyName': { input: { companyName: string }; output: StudioSnapshot }
-    'studio.setActiveProject': { input: { projectId: string | null }; output: StudioSnapshot }
+    'studio.resolveScope': { input: ScopeInput | undefined; output: ProjectScopeMeta }
+    'studio.snapshot': { input: (ScopeInput & { refreshCli?: boolean }) | undefined; output: StudioSnapshot }
+    'studio.openHall': { input: { scopeKey?: string | null; projectId?: string | null; workspaceId?: string | null } | undefined; output: { opened: boolean; message: string } }
+    'studio.saveCompanyName': { input: { scopeKey?: string | null; companyName: string }; output: StudioSnapshot }
+    'studio.setActiveProject': { input: { scopeKey?: string | null; projectId: string | null }; output: StudioSnapshot }
     'studio.updateDepartment': {
-      input: { departmentId: string; name?: string; capacity?: number; accent?: string; rugTint?: string }
+      input: { scopeKey?: string | null; departmentId: string; name?: string; capacity?: number; accent?: string; rugTint?: string }
       output: StudioSnapshot
     }
     'studio.removeDeskSlot': {
-      input: { departmentId: string; slotIndex: number; deleteIfLast?: boolean }
+      input: { scopeKey?: string | null; departmentId: string; slotIndex: number; deleteIfLast?: boolean }
       output: StudioSnapshot
     }
     'studio.deleteDepartment': {
-      input: { departmentId: string; mode?: 'evacuate' | 'removeSeats' }
+      input: { scopeKey?: string | null; departmentId: string; mode?: 'evacuate' | 'removeSeats' }
       output: StudioSnapshot
     }
     'studio.moveSeat': {
-      input: { seatId: string; targetDepartmentId: string; targetSlotIndex?: number }
+      input: { scopeKey?: string | null; seatId: string; targetDepartmentId: string; targetSlotIndex?: number }
       output: StudioSnapshot
-    }
-    'studio.delegateRuleToHr': {
-      input: { targetSeatId: string; instruction: string; title?: string }
-      output: { snapshot: StudioSnapshot; rule: EmployeeRule; message: string }
     }
     'studio.delegateToSteward': {
       input: {
+        scopeKey?: string | null
         targetSeatId?: string | null
         instruction: string
-        mode?: 'auto_hunt' | 'quick_rule' | 'general'
+        mode?: 'quick_rule' | 'general'
+        ruleScope?: 'project' | 'global'
         newSession?: boolean
         attachments?: ComposerAttachment[]
       }
@@ -280,39 +393,50 @@ declare module 'orca' {
         message: string
       }
     }
+    'studio.moveRuleScope': {
+      input: { scopeKey?: string | null; seatId: string; ruleId: string; targetScope: 'project' | 'global' }
+      output: StudioSnapshot
+    }
     'studio.searchGithubSkills': {
-      input: { query: string }
+      input: { scopeKey?: string | null; query: string }
       output: { skills: SkillCatalogEntry[]; warning?: string | null }
     }
     'studio.toggleRule': {
-      input: { seatId: string; ruleId: string; enabled: boolean }
+      input: { scopeKey?: string | null; seatId: string; ruleId: string; enabled: boolean }
       output: StudioSnapshot
     }
     'studio.removeRule': {
-      input: { seatId: string; ruleId: string }
+      input: { scopeKey?: string | null; seatId: string; ruleId: string }
       output: StudioSnapshot
     }
-    'studio.markReplyRead': { input: { seatId: string }; output: StudioSnapshot }
+    'studio.markReplyRead': { input: { scopeKey?: string | null; seatId: string }; output: StudioSnapshot }
+    'studio.meetingSend': {
+      input: { scopeKey?: string | null; prompt: string; targetSeatIds?: string[]; broadcastAll?: boolean; autoHandoff?: boolean | null; quoteMessageId?: string | null; newSession?: boolean; attachments?: ComposerAttachment[] }
+      output: { delivered: boolean; detail: string; deliveredSeatIds: string[]; failedSeatIds: string[]; snapshot: StudioSnapshot }
+    }
+    'studio.meetingForward': {
+      input: { scopeKey?: string | null; messageId?: string; fromSeatId: string; toSeatId: string; note?: string; summary?: string }
+      output: { outcome: DispatchOutcome; snapshot: StudioSnapshot }
+    }
+    'studio.meetingMarkRead': {
+      input: { scopeKey?: string | null; messageId?: string; seatId?: string; all?: boolean }
+      output: StudioSnapshot
+    }
+    'studio.meetingSyncReports': {
+      input: { scopeKey?: string | null } | undefined
+      output: { addedCount: number; snapshot: StudioSnapshot }
+    }
     'studio.addDepartment': {
-      input: { name: string; accent: string; rugTint: string }
+      input: { scopeKey?: string | null; name: string; accent: string; rugTint: string }
       output: StudioSnapshot
-    }
-    'studio.initStarterCompany': {
-      input: {
-        agent: string
-        model?: string | null
-        effort?: string | null
-        projectId?: string | null
-        smartRoleModels?: boolean
-      }
-      output: { snapshot: StudioSnapshot; message: string }
     }
     'studio.assignBot': {
-      input: { botId: string; departmentId?: string; roleId?: string }
+      input: { scopeKey?: string | null; botId: string; departmentId?: string; roleId?: string }
       output: StudioSnapshot
     }
     'studio.hireEmployee': {
       input: {
+        scopeKey?: string | null
         name: string
         title: string
         roleId: string
@@ -331,6 +455,7 @@ declare module 'orca' {
     }
     'studio.updateSeat': {
       input: {
+        scopeKey?: string | null
         seatId: string
         patch: Partial<
           Pick<
@@ -350,26 +475,24 @@ declare module 'orca' {
       output: StudioSnapshot
     }
     'studio.moveDepartment': {
-      input: { seatId: string; targetDepartmentId: string }
+      input: { scopeKey?: string | null; seatId: string; targetDepartmentId: string }
       output: { snapshot: StudioSnapshot; moved: boolean; message: string }
     }
     'studio.removeSeat': {
-      input: { seatId: string }
+      input: { scopeKey?: string | null; seatId: string }
       output: StudioSnapshot
     }
     'studio.setEmployeeModel': {
-      input: { seatId: string; agent: string; model?: string | null; effort?: string | null }
-      output: { snapshot: StudioSnapshot; message: string }
-    }
-    'studio.applySmartModels': {
-      input: undefined
+      input: { scopeKey?: string | null; seatId: string; agent: string; model?: string | null; effort?: string | null }
       output: { snapshot: StudioSnapshot; message: string }
     }
     'studio.dispatchTask': {
       input: {
+        scopeKey?: string | null
         seatId: string
         prompt: string
         taskTitle?: string
+        autoHandoff?: boolean | null
         newSession?: boolean
         focusWindow?: boolean
         attachments?: ComposerAttachment[]
@@ -377,27 +500,27 @@ declare module 'orca' {
       output: { outcome: DispatchOutcome; snapshot: StudioSnapshot }
     }
     'studio.searchWorkspaceFiles': {
-      input: { seatId?: string; query: string }
+      input: { scopeKey?: string | null; seatId?: string; query: string }
       output: { rootPath: string | null; files: WorkspaceFileItem[] }
     }
     'studio.saveAttachment': {
-      input: { seatId?: string; dataBase64: string; mimeType: string; fileName?: string }
+      input: { scopeKey?: string | null; seatId?: string; dataBase64: string; mimeType: string; fileName?: string }
       output: ComposerAttachment
     }
     'studio.voiceStart': {
-      input: { seatId?: string } | undefined
+      input: { scopeKey?: string | null; seatId?: string } | undefined
       output: { ok: boolean; recordingId?: string; modelLabel?: string; error?: string }
     }
     'studio.voiceStop': {
-      input: { recordingId?: string; cancel?: boolean } | undefined
+      input: { scopeKey?: string | null; recordingId?: string; cancel?: boolean } | undefined
       output: { ok: boolean; text: string; durationMs?: number; modelLabel?: string; error?: string }
     }
     'studio.handoffOutput': {
-      input: { fromSeatId: string; summary: string }
+      input: { scopeKey?: string | null; fromSeatId: string; summary: string }
       output: { outcome: DispatchOutcome; snapshot: StudioSnapshot }
     }
     'studio.readEmployeeOutput': {
-      input: { seatId: string }
+      input: { scopeKey?: string | null; seatId: string }
       output: {
         ok: boolean
         state: string | null
@@ -406,15 +529,16 @@ declare module 'orca' {
       }
     }
     'studio.openEmployeeChat': {
-      input: { seatId: string }
+      input: { scopeKey?: string | null; seatId: string }
       output: { opened: boolean; message: string }
     }
     'studio.createRun': {
-      input: { title: string; objective: string; startSeatId?: string; seatIds?: string[] }
+      input: { scopeKey?: string | null; title: string; objective: string; startSeatId?: string; seatIds?: string[] }
       output: { snapshot: StudioSnapshot; runId: string; outcome: DispatchOutcome }
     }
     'studio.advanceStep': {
       input: {
+        scopeKey?: string | null
         runId: string
         stepId: string
         action: 'complete' | 'approve_and_handoff' | 'reject'
@@ -424,23 +548,23 @@ declare module 'orca' {
       output: { snapshot: StudioSnapshot; outcome: DispatchOutcome | null; message: string }
     }
     'studio.searchSkills': {
-      input: { query?: string }
+      input: { scopeKey?: string | null; query?: string }
       output: { skills: SkillCatalogEntry[] }
     }
     'studio.installSkills': {
-      input: { seatId: string; skills: SkillInstallSpec[] }
+      input: { scopeKey?: string | null; seatId: string; skills: SkillInstallSpec[] }
       output: { installed: string[]; skipped: string[]; snapshot: StudioSnapshot }
     }
     'studio.removeSkill': {
-      input: { seatId: string; slug: string }
+      input: { scopeKey?: string | null; seatId: string; slug: string }
       output: { removed: boolean; snapshot: StudioSnapshot }
     }
     'studio.bindSeatToOfficialBot': {
-      input: { seatId: string; botId: string }
+      input: { scopeKey?: string | null; seatId: string; botId: string }
       output: { snapshot: StudioSnapshot; message: string }
     }
     'studio.proposeOfficialBots': {
-      input: { seatIds?: string[]; proposerBotName?: string; openProposerChat?: boolean } | undefined
+      input: { scopeKey?: string | null; seatIds?: string[]; proposerBotName?: string; openProposerChat?: boolean } | undefined
       output: {
         snapshot: StudioSnapshot
         delivered: boolean
@@ -450,16 +574,28 @@ declare module 'orca' {
       }
     }
     'studio.syncOfficialBots': {
-      input: undefined
+      input: { scopeKey?: string | null } | undefined
       output: { snapshot: StudioSnapshot; linked: string[]; message: string }
     }
     'studio.readEmployeeMemory': {
-      input: { seatId: string }
+      input: { scopeKey?: string | null; seatId: string }
       output: EmployeeMemoryData
     }
     'studio.saveEmployeeMemory': {
-      input: { seatId: string; memoryMd: string }
+      input: { scopeKey?: string | null; seatId: string; target?: 'project' | 'global'; memoryMd: string }
       output: { ok: boolean; snapshot: StudioSnapshot; message: string }
+    }
+    'studio.moveMemoryLeaksToProject': {
+      input: { scopeKey?: string | null; seatId: string }
+      output: { movedCount: number; memory: EmployeeMemoryData; snapshot: StudioSnapshot; message: string }
+    }
+    'studio.resetScopeSessions': {
+      input: { scopeKey?: string | null } | undefined
+      output: { resetCount: number; snapshot: StudioSnapshot; message: string }
+    }
+    'studio.pruneMissingScopes': {
+      input: { scopeKey?: string | null } | undefined
+      output: { removedCount: number; removedNames: string[]; snapshot: StudioSnapshot; message: string }
     }
   }
 

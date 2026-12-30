@@ -1,10 +1,14 @@
-﻿import { mkdir, stat, writeFile } from 'node:fs/promises'
+﻿import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { PluginRequestInput } from 'orca'
-import type { JsonValue, OrcaWorkerApi, PluginEvents } from 'orca/worker'
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type {
+  ActiveHandoffLink,
   CompanyState,
+  ProjectScopeMeta,
+  ProjectScopeState,
+  ScopeInput,
+  ScopedSeatRuntime,
   ComposerAttachment,
   Department,
   DispatchOutcome,
@@ -14,6 +18,7 @@ import type {
   InstalledAgentCatalog,
   LiveSeatStatus,
   LiveSeatView,
+  MeetingMessage,
   OfficialBotInfo,
   ProjectSummary,
   StudioSnapshot,
@@ -28,13 +33,16 @@ import {
 } from './composer-tools'
 import {
   buildHrGeneralPrompt,
+  projectFence,
+  type ProjectPromptContext,
   processHrActionInbox,
   writeHrRosterSnapshot
 } from './hr-actions'
 import {
-  dispatchToOfficialBot,
+  dispatchToOfficialBotScoped,
+  dispatchToOfficialBotHomeChat,
   fetchAgentCatalog,
-  fetchOfficialBotChats,
+  fetchOfficialBotChatBySessionId,
   fetchOfficialBots,
   fetchRunningAgentSessions,
   fetchWorktreePs,
@@ -51,6 +59,15 @@ import {
   type WorktreePsEntry
 } from './orca-cli-bridge'
 import {
+  assertLocalPath,
+  buildProjectMemorySlug,
+  detectProjectMemoryLeakLines,
+  ensureProjectMemoryFile,
+  moveProjectMemoryLeaks,
+  readProjectMemoryForHome,
+  removeProjectRuleFile,
+  saveProjectMemoryForHome,
+  writeProjectRuleFile,
   ensureEmployeeHomeFiles,
   employeeRuleSlug,
   installSkillsToHome,
@@ -68,7 +85,7 @@ import {
   searchOnlineGitHubSkills,
   writeEmployeeRuleFile
 } from './skill-hunter'
-import { DEFAULT_DEPARTMENTS, findRoleTemplate, LOOK_PRESETS, ROLE_TEMPLATES } from './templates'
+import { findRoleTemplate, LOOK_PRESETS } from './templates'
 
 const STATE_STORAGE_KEY = 'company_state_v1'
 const HALL_FILE_REL = '.orca/company-hall.company-studio.json'
@@ -77,6 +94,37 @@ let activeVoiceManager: StudioVoiceManager | null = null
 
 const FIXED_HR_DEPT_ID = 'fixed_hr_room'
 const FIXED_HR_SEAT_ID = 'fixed_hr_seat'
+
+function isSilentBotReply(text: string | null | undefined): boolean {
+  const t = String(text ?? '').trim()
+  return !t || /^NO_REPLY$/i.test(t)
+}
+
+function appendMeetingMessage(state: CompanyState, msg: MeetingMessage): CompanyState {
+  if (msg.kind === 'employee_report' && isSilentBotReply(msg.content)) return state
+  const feed = Array.isArray(state.meetingFeed) ? [...state.meetingFeed] : []
+  const recent = feed.slice(-40)
+  const trimmed = msg.content.trim()
+  if (
+    (msg.dedupKey && recent.some((item) => item.dedupKey === msg.dedupKey)) ||
+    (msg.kind === 'employee_report' &&
+      trimmed &&
+      recent.some(
+        (item) =>
+          item.kind === 'employee_report' &&
+          item.seatId === msg.seatId &&
+          item.content.trim() === trimmed
+      ))
+  ) {
+    return state
+  }
+  feed.push(JSON.parse(JSON.stringify(msg)) as MeetingMessage)
+  return { ...state, meetingFeed: feed.slice(-120) }
+}
+
+function meetingUnreadCount(state: CompanyState): number {
+  return (state.meetingFeed ?? []).filter((m) => m.unread).length
+}
 
 function createFixedHrDepartment(): Department {
   return {
@@ -224,42 +272,6 @@ function resolveModelSelection(
   }
 }
 
-function pickSmartRoleModel(
-  catalog: readonly InstalledAgentCatalog[],
-  roleId: string,
-  fallbackAgent: string,
-  fallbackModel?: string | null,
-  fallbackEffort?: string | null
-): { agent: string; model: string | null; effort: string | null } {
-  const preferredByRole: Record<string, { agent: string; model: string; effort?: string }[]> = {
-    pm: [{ agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }],
-    ui: [
-      { agent: 'antigravity', model: 'claude-sonnet-5-5', effort: 'high' },
-      { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' }
-    ],
-    dev: [
-      { agent: 'codex', model: 'gpt-6.3-astra', effort: 'high' },
-      { agent: 'antigravity', model: 'claude-opus-5-5', effort: 'high' }
-    ],
-    qa: [
-      { agent: 'codex', model: 'gpt-6.2-sol', effort: 'medium' },
-      { agent: 'antigravity', model: 'gemini-4-carbon', effort: 'medium' }
-    ],
-    video: [{ agent: 'antigravity', model: 'gemini-4-neon', effort: 'medium' }],
-    hr: [{ agent: 'antigravity', model: 'gemini-4-carbon', effort: 'medium' }],
-    growth: [{ agent: 'antigravity', model: 'gemini-4-neon', effort: 'medium' }]
-  }
-
-  for (const cand of preferredByRole[roleId] ?? []) {
-    const ag = catalog.find((a) => a.id === cand.agent)
-    const mod = ag?.models.find((m) => m.id === cand.model)
-    if (ag && mod) {
-      return resolveModelSelection(catalog, ag.id, mod.id, cand.effort ?? null)
-    }
-  }
-  return resolveModelSelection(catalog, fallbackAgent, fallbackModel, fallbackEffort)
-}
-
 function formatModelDisplay(
   catalog: readonly InstalledAgentCatalog[],
   seat: EmployeeSeat
@@ -274,11 +286,21 @@ function formatModelDisplay(
   return modelText
 }
 
-export function buildDispatchPrompt(input: {
+function handoffInstruction(override: boolean | null | undefined, next: EmployeeSeat | null): string {
+  if (override === false) {
+    return '⚠️ 本次任务老板已临时关闭自动交接：完成后只直接向老板汇报结果，严禁主动发消息或交接给下一棒同事。'
+  }
+  return override && next
+    ? `本次任务完成后由工作室自动交接给下一棒同事「${next.name}」，请在回复中写清交接要点，无需另行发消息。`
+    : ''
+}
+
+export function buildDispatchPrompt(input: ProjectPromptContext & {
   seat: EmployeeSeat
   departmentName: string
   homeDir: string
   nextSeat: EmployeeSeat | null
+  autoHandoffOverride?: boolean | null
   taskTitle: string
   prompt: string
   upstreamSummary?: string
@@ -288,22 +310,42 @@ export function buildDispatchPrompt(input: {
   workspaceRoot?: string | null
 }): string {
   const enabledRules = (input.seat.rules ?? []).filter((r) => r.enabled)
+  const projectRules = enabledRules.filter((r) => r.ruleScope === 'project')
+  const globalRules = enabledRules.filter((r) => r.ruleScope !== 'project')
+  const reportOnly = input.autoHandoffOverride === false
+  const policy = reportOnly
+    ? '本次任务完成后仅直接向老板汇报（已临时关闭自动交接）'
+    : input.autoHandoffOverride && input.nextSeat
+      ? '本次任务完成后自动交接给下一棒'
+      : policyLabel(input.seat.handoffPolicy)
+  const projectPrefix = input.scopeMeta?.workspaceName || '工作室'
   const lines = [
+    `[${projectPrefix}] ${input.taskTitle}`,
     `【AI 公司工作室派活】${input.taskTitle}`,
     `岗位：${input.departmentName} · ${input.seat.title}（${input.seat.name}）`,
+    ...projectFence(input),
     `专属目录：${input.homeDir}`,
     ...(input.workspaceRoot ? [`项目根目录：${input.workspaceRoot}`] : []),
-    `完工策略：${policyLabel(input.seat.handoffPolicy)}`,
-    input.nextSeat ? `下一棒同事：${input.nextSeat.name}（${input.nextSeat.title}）` : '下一棒：直接向老板汇报',
+    `完工策略：${policy}`,
+    reportOnly
+      ? '下一棒：本次仅向老板汇报'
+      : input.nextSeat ? `下一棒同事：${input.nextSeat.name}（${input.nextSeat.title}）` : '下一棒：直接向老板汇报',
     '',
     '## 岗位职责',
     input.seat.soulPurpose
   ]
-  if (enabledRules.length > 0) {
+  if (projectRules.length > 0) {
     lines.push(
       '',
-      '## 必须严格遵守的岗位规则（由安人事安装）',
-      ...enabledRules.map((r, idx) => `${idx + 1}. 【${r.title}】${r.content.trim()}`)
+      `## 本项目专属规则（仅适用于 ${projectPrefix}）`,
+      ...projectRules.map((r, idx) => `${idx + 1}. 【${r.title}】${r.content.trim()}`)
+    )
+  }
+  if (globalRules.length > 0) {
+    lines.push(
+      '',
+      '## 必须严格遵守的岗位规则（全公司通用，由安人事安装）',
+      ...globalRules.map((r, idx) => `${idx + 1}. 【${r.title}】${r.content.trim()}`)
     )
   }
 
@@ -346,53 +388,13 @@ export function buildDispatchPrompt(input: {
     '',
     '## 交付规范',
     '1. 严格按岗位职责与上述岗位规则执行，涉及代码请基于当前项目真实文件分析或实现；若包含 @文件路径 或图片附件请务必读取查看。',
-    '2. 完成后用清晰的分点总结核心产出、关键文件路径与下一棒建议。'
+    reportOnly
+      ? '2. 完成后向老板分点总结核心产出与关键文件路径。'
+      : '2. 完成后用清晰的分点总结核心产出、关键文件路径与下一棒建议。'
   )
+  const instruction = handoffInstruction(input.autoHandoffOverride, input.nextSeat)
+  if (instruction) lines.push(instruction)
   return lines.join('\n')
-}
-
-export function buildStewardHuntPrompt(input: {
-  targetSeat: EmployeeSeat
-  targetDepartmentName: string
-  targetHomeDir: string
-  installedSkills: readonly string[]
-  instruction: string
-  candidates: readonly import('./protocol').SkillCatalogEntry[]
-}): string {
-  const candLines =
-    input.candidates.length > 0
-      ? input.candidates
-          .slice(0, 8)
-          .map(
-            (c, i) =>
-              `${i + 1}. \`${c.slug}\` · GitHub: ${c.repo || ''} (★${c.stars ?? 0})\n   - 简介：${c.description}\n   - 原始文件：${c.rawUrl || c.repoUrl || ''}`
-          )
-      : ['（预检索暂无直接命中，请你主动联网搜索 GitHub / skills.sh / 开源 Agent Skills 仓库）']
-
-  return [
-    `【制度官·安人事委派任务】为「${input.targetSeat.name}」搜寻并安装专业 Skills / 制定岗位规则`,
-    '',
-    '## 你的角色',
-    '你是公司的制度与技能官（安人事），负责代表老板为员工去 GitHub、skills.sh 等专业社区搜寻高质量 `SKILL.md` 并直接安装到员工目录，以及制定必须严格遵守的岗位规则。',
-    '',
-    '## 目标员工档案',
-    `- 姓名：${input.targetSeat.name}`,
-    `- 岗位：${input.targetDepartmentName} · ${input.targetSeat.title}`,
-    `- 职责：${input.targetSeat.soulPurpose}`,
-    `- 已有技能：${input.installedSkills.length > 0 ? input.installedSkills.join(', ') : '无'}`,
-    `- 员工专属目录（必须把文件装在这里！）：${input.targetHomeDir}`,
-    '',
-    '## 老板指令',
-    input.instruction,
-    '',
-    '## GitHub 预检索到的候选专业 Skills',
-    ...candLines,
-    '',
-    '## 必须执行的落盘步骤',
-    `1. 如果老板要求安装技能：从上述 GitHub 链接或你自行去 GitHub / skills.sh 搜到的高星专业仓库中，挑选最匹配的 1~3 个专业技能，拉取完整内容并写入 \`${input.targetHomeDir}\\skills\\<slug>\\SKILL.md\`（必须带 YAML frontmatter \`name\` 与 \`description\`），并同步复制一份到 \`${input.targetHomeDir}\\.agents\\skills\\<slug>\\SKILL.md\`。`,
-    `2. 如果老板要求制定规则：将结构化、可执行的行为规则写入 \`${input.targetHomeDir}\\rules\\<slug>.md\`（头部包含 YAML frontmatter：\`title\`、\`installedBy: 安人事\`、\`enabled: true\`）。`,
-    '3. 完成后向老板汇报：安装了哪些技能/规则、来源 GitHub 仓库链接、以及为什么适合该岗位。'
-  ].join('\n')
 }
 
 function mergeSeatRulesWithDisk(
@@ -452,19 +454,96 @@ function buildWorkflowSteps(
   })
 }
 
-function normalizePathKey(p: string): string {
-  return p.replace(/[\\/]+$/, '').toLowerCase()
+export function normalizePathKey(p: string): string {
+  return path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+export const makeWorkspaceScopeKey = (p: string) => 'ws:' + normalizePathKey(p)
+const runtimeKey = (scopeKey: string, seatId: string) => `${scopeKey}::${seatId}`
+const clean = <T>(value: T): T => JSON.parse(JSON.stringify(value))
+const defaultMeta: ProjectScopeMeta = {
+  scopeKey: 'default', projectId: null, workspaceId: null, workspaceName: '默认工作区', workspacePath: ''
+}
+type Company = CompanyState & { version: 2; scopes: Record<string, ProjectScopeState>; companyRevision: number }
+type ScopeTarget = { scopeKey?: string | null; workspaceId?: string | null; projectId?: string | null }
+
+export function isBotHomePath(p: string): boolean {
+  return Boolean(p && /(?:^|\/)\.orca\/bots(?:\/|$)/.test(normalizePathKey(p)))
+}
+
+function profile(seat: EmployeeSeat): EmployeeSeat {
+  const { activeSessionId, lastReplyText, lastReplyAt, lastAutoHandoffAt, hasUnreadReply,
+    pendingAutoHandoffOverride, projectId, workspaceId, ...shared } = seat
+  shared.rules = (shared.rules ?? [])
+    .filter((r) => r.ruleScope !== 'project')
+    .map((r) => ({ ...r, ruleScope: 'global' as const }))
+  if (seat.bindingKind === 'orca-bot') {
+    shared.botHomePath ??= shared.workspacePath ?? null
+    shared.botFolderWorkspaceId ??= workspaceId?.startsWith('folder:') ? workspaceId : null
+    delete shared.workspacePath
+  }
+  return shared
+}
+
+function runtimeOf(seat: Partial<EmployeeSeat>, previous?: ScopedSeatRuntime): ScopedSeatRuntime {
+  const silent = isSilentBotReply(seat.lastReplyText)
+  return {
+    ...previous,
+    sessionId: seat.activeSessionId ?? null,
+    lastReplyText: silent ? null : seat.lastReplyText!,
+    lastReplyAt: silent ? null : seat.lastReplyAt ?? null,
+    hasUnreadReply: !silent && Boolean(seat.hasUnreadReply),
+    lastAutoHandoffAt: seat.lastAutoHandoffAt ?? null,
+    pendingAutoHandoffOverride: seat.pendingAutoHandoffOverride ?? null
+  }
+}
+
+function emptyScope(meta: ProjectScopeMeta): ProjectScopeState {
+  return { meta, meetingFeed: [], runs: [], seatRuntime: {}, seatRules: {}, updatedAt: Date.now() }
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  await activateStudio(orca, { launchStudioChatViaCli, sendToExistingSession, fetchRunningAgentSessions,
+    fetchWorktreePs, fetchOfficialBots, fetchAgentCatalog, readAgentSessionOutput, fetchOfficialBotChatBySessionId })
+}
+
+export async function activateStudio(orca: OrcaWorkerApi, sessions: {
+  launchStudioChatViaCli: typeof launchStudioChatViaCli
+  sendToExistingSession: typeof sendToExistingSession
+  fetchRunningAgentSessions: typeof fetchRunningAgentSessions
+  fetchWorktreePs?: typeof fetchWorktreePs
+  fetchOfficialBots?: typeof fetchOfficialBots
+  fetchAgentCatalog?: typeof fetchAgentCatalog
+  dispatchToOfficialBotScoped?: typeof dispatchToOfficialBotScoped
+  openOfficialBotChat?: typeof openOfficialBotChat
+  fetchOfficialBotChatBySessionId?: typeof fetchOfficialBotChatBySessionId
+  readAgentSessionOutput?: typeof readAgentSessionOutput
+}) {
   setCliLogger((msg) => orca.log(msg))
   const voiceManager = new StudioVoiceManager()
   activeVoiceManager = voiceManager
 
-  const liveStatusByWorkspace = new Map<
-    string,
-    { state: 'working' | 'blocked' | 'waiting' | 'done'; title?: string; at: number }
-  >()
+  let company!: Company
+  const sessionOwnerIndex = new Map<string, { scopeKey: string; seatId: string }>()
+  // Scope operations may overlap. Company edits wait for earlier operations across all projects.
+  const tails = new Map<string, Promise<void>>()
+  let sharedTail = Promise.resolve()
+  let storageTail = Promise.resolve()
+  function schedule<T>(key: string | null, work: () => Promise<T>): Promise<T> {
+    const pending = key ? [sharedTail, tails.get(key)] : [sharedTail, ...tails.values()]
+    const job = Promise.all(pending).then(work)
+    const tail = job.then(() => {}, () => {})
+    if (key) tails.set(key, tail)
+    else sharedTail = tail
+    return job
+  }
+
+  function persist() {
+    const snapshot = clean(company)
+    const write = storageTail.then(() => orca.storage.set(STATE_STORAGE_KEY, snapshot as unknown as JsonValue))
+    storageTail = write.then(() => {}, () => {})
+    return write
+  }
   let cachedWorktrees: WorktreePsEntry[] = []
   let cachedBots: OfficialBotInfo[] = []
   let cachedCatalog: InstalledAgentCatalog[] = []
@@ -478,20 +557,65 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const previousSessionState = new Map<string, string>()
   const optimisticWorkingUntil = new Map<string, number>()
   const activeTaskNoteBySeat = new Map<string, string>()
-  let lastBroadcastSig = ''
+  const lastBroadcastSig = new Map<string, string>()
+  // A freshly opened editor can paint the last complete projection for this exact key immediately.
+  // Only shared settings and the matching scope may supply its first frame.
+  const recentSnapshots = new Map<string, StudioSnapshot>()
 
-  const findSessionForSeat = (seat: EmployeeSeat): LiveAgentSessionRow | undefined => {
-    const seatUuid = normalizeSessionUuid(seat.activeSessionId)
-    if (seatUuid) {
-      const exact = cachedSessions.find((s) => normalizeSessionUuid(s.orcaSessionId) === seatUuid)
-      if (exact) return exact
+  function canUseSessionForScope(sessionId: string, scopeKey: string, seatId: string) {
+    const uuid = normalizeSessionUuid(sessionId)
+    if (!uuid || uuid === 'home') return false
+    const owner = sessionOwnerIndex.get(uuid)
+    if (!owner || (owner.scopeKey === scopeKey && owner.seatId === seatId)) return true
+    orca.log(`项目隔离拒绝跨作用域复用会话：${scopeKey} / ${seatId}`)
+    return false
+  }
+
+  function rebuildSessionOwnerIndex(state: Company) {
+    sessionOwnerIndex.clear()
+    const entries = Object.entries(state.scopes).flatMap(([scopeKey, scope]) =>
+      Object.entries(scope.seatRuntime).map(([seatId, rt]) => ({ scopeKey, seatId, rt,
+        created: rt.sessionCreatedAt ?? rt.lastDispatchedAt ?? Infinity })))
+    let repaired = false
+    for (const { scopeKey, seatId, rt } of entries.sort((a, b) => a.created - b.created)) {
+      if (!rt.sessionId) continue
+      if (!canUseSessionForScope(rt.sessionId, scopeKey, seatId)) {
+        state.scopes[scopeKey].seatRuntime[seatId] = runtimeOf({})
+        repaired = true
+        continue
+      }
+      sessionOwnerIndex.set(normalizeSessionUuid(rt.sessionId)!, { scopeKey, seatId })
     }
-    if (seat.bindingKind === 'orca-bot' && seat.botName) {
-      return cachedSessions
-        .filter((s) => s.workspace === seat.botName || s.title === seat.botName)
-        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]
+    return repaired
+  }
+
+  function clearScopedSession(scopeKey: string, seatId: string): boolean {
+    const scope = company.scopes[scopeKey]
+    const rt = scope?.seatRuntime[seatId]
+    const key = runtimeKey(scopeKey, seatId)
+    optimisticWorkingUntil.delete(key)
+    activeTaskNoteBySeat.delete(key)
+    if (!rt) return false
+    const hadSession = Boolean(rt.sessionId)
+    const uuid = normalizeSessionUuid(rt.sessionId)
+    if (uuid) {
+      const owner = sessionOwnerIndex.get(uuid)
+      if (owner && owner.scopeKey === scopeKey && owner.seatId === seatId) {
+        sessionOwnerIndex.delete(uuid)
+      }
+      previousSessionState.delete(uuid)
     }
-    return undefined
+    rt.sessionId = null
+    rt.sessionCreatedAt = null
+    rt.pendingAutoHandoffOverride = null
+    rt.activeHandoffFromSeatId = null
+    return hadSession
+  }
+
+  function findSessionForScopedSeat(scopeKey: string, seatId: string, rt?: ScopedSeatRuntime) {
+    if (!rt?.sessionId || !canUseSessionForScope(rt.sessionId, scopeKey, seatId)) return undefined
+    const uuid = normalizeSessionUuid(rt.sessionId)
+    return cachedSessions.find((s) => normalizeSessionUuid(s.orcaSessionId) === uuid)
   }
 
   const stopWorkingPoll = () => {
@@ -501,12 +625,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   const syncHrActionsIfAny = async (
-    state: CompanyState
-  ): Promise<{ state: CompanyState; changed: boolean }> => {
+    scopeKey: string, legacy = false
+  ): Promise<boolean> => {
+    const state = projectState(scopeKey)
     const hrSeat = state.seats.find((s) => s.locked || s.roleId === 'hr')
-    if (!hrSeat) return { state, changed: false }
+    if (!hrSeat) return false
     const { employeesRoot } = await readSettings()
-    const hrHomeDir = resolveSeatHomeDir(hrSeat, employeesRoot)
+    const root = resolveSeatHomeDir(hrSeat, employeesRoot)
+    const hrHomeDir = legacy ? root : hrProjectHome(root, scopeKey)
     const res = await processHrActionInbox({
       hrHomeDir,
       state,
@@ -515,14 +641,39 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       log: (msg) => orca.log(msg)
     })
     if (res.changed) {
-      const saved = await saveState(res.state)
-      return { state: saved, changed: true }
+      const hrMsgState =
+        res.summaryLines && res.summaryLines.length > 0
+          ? appendMeetingMessage(
+              { ...res.state, meetingFeed: state.meetingFeed },
+              {
+                id: `meeting_hr_${Date.now().toString(36)}`,
+                kind: 'system',
+                createdAt: Date.now(),
+                seatId: hrSeat.id,
+                authorName: hrSeat.name,
+                authorTitle: hrSeat.title,
+                authorColor: hrSeat.look?.outfitColor,
+                departmentName: '人事中心',
+                isOfficialBot: hrSeat.bindingKind === 'orca-bot',
+                content: `🎉 安人事已自动同步组织变更：\n${res.summaryLines.map((l) => `- ${l}`).join('\n')}`,
+                dedupKey: `hr:${res.summaryLines.join('|').slice(0, 120)}`,
+                unread: false,
+                decisionState: 'acknowledged'
+              }
+            )
+          : { ...res.state, meetingFeed: state.meetingFeed }
+      await saveState(scopeKey, hrMsgState, true)
+      return true
     }
-    return { state, changed: false }
+    return false
+  }
+
+  function hrProjectHome(root: string, scopeKey: string) {
+    return path.join(root, 'hr-projects', buildProjectMemorySlug(scopeKey))
   }
 
   const autoLinkOfficialBots = async (
-    state: CompanyState
+    scopeKey: string, state: CompanyState
   ): Promise<{ state: CompanyState; changed: boolean; linked: string[] }> => {
     if (cachedBots.length === 0) {
       return { state, changed: false, linked: [] }
@@ -542,25 +693,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       // Keep existing official bot's real homePath / workspaceId fresh AND self-heal legacy skill migration!
       if (seat.bindingKind === 'orca-bot' && seat.botId) {
         const liveBot = cachedBots.find(
-          (b) => b.id === seat.botId || norm(b.name) === norm(seat.botName || seat.name)
+          (b) => b.id === seat.botId
         )
-        const diskBotHome = await resolveOfficialBotHomeDirById(liveBot?.id ?? seat.botId)
-        const realBotHome = liveBot?.homePath ?? diskBotHome ?? seat.workspacePath
-        const nextWsId = liveBot?.workspaceId ?? seat.workspaceId
+        const realBotHome = liveBot?.homePath ?? seat.botHomePath ?? await resolveOfficialBotHomeDirById(seat.botId)
+        const nextWsId = liveBot?.workspaceId ?? seat.botFolderWorkspaceId
         let seatChanged = false
         let updated: EmployeeSeat = seat
 
         if (
           (liveBot && (liveBot.id !== seat.botId || liveBot.name !== seat.botName)) ||
-          realBotHome !== seat.workspacePath ||
-          nextWsId !== seat.workspaceId
+          realBotHome !== seat.botHomePath ||
+          nextWsId !== seat.botFolderWorkspaceId
         ) {
           updated = {
             ...updated,
             botId: liveBot?.id ?? seat.botId,
             botName: liveBot?.name ?? seat.botName,
-            workspacePath: realBotHome,
-            workspaceId: nextWsId
+            botHomePath: realBotHome,
+            botFolderWorkspaceId: nextWsId
           }
           seatChanged = true
         }
@@ -606,8 +756,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         bindingKind: 'orca-bot',
         botId: match.id,
         botName: match.name,
-        workspacePath: realBotHome,
-        workspaceId: match.workspaceId ?? undefined,
+        botHomePath: realBotHome,
+        botFolderWorkspaceId: match.workspaceId ?? null,
         activeSessionId: null,
         migratedLegacyToBot: 2
       }
@@ -626,8 +776,142 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     if (!changed) return { state, changed: false, linked }
-    const saved = await saveState({ ...state, seats: nextSeats })
+    const saved = await saveState(scopeKey, { ...state, seats: nextSeats })
     return { state: saved, changed: true, linked }
+  }
+
+  async function syncCompany(scopeKey: string) {
+    const changed = new Set<string>()
+    // Unscoped V1 actions are consumed once in their original scope. V2 writes to separate inboxes.
+    const legacyKey = company.lastHrDispatchScopeKey || Object.keys(company.scopes)[0] || scopeKey
+    if (company.scopes[legacyKey] && await syncHrActionsIfAny(legacyKey, true)) changed.add(legacyKey)
+    for (const key of Object.keys(company.scopes)) {
+      if (await syncHrActionsIfAny(key)) changed.add(key)
+    }
+    const linked = await autoLinkOfficialBots(scopeKey, projectState(scopeKey))
+    await hydrateSeatsWithRealModels(scopeKey, linked.state)
+    return changed
+  }
+
+  async function pollScope(scopeKey: string, manual = false) {
+    const scope = company.scopes[scopeKey]
+    const state = projectState(scopeKey)
+    let stateWithFeed = state
+    let anyBusy = false
+    let addedCount = 0
+    let changed = false
+    const autoHandoffQueue: { scopeKey: string; fromSeat: EmployeeSeat; summary: string }[] = []
+    for (const seat of state.seats) {
+      const rt = scope.seatRuntime[seat.id]
+      const id = rt?.sessionId
+      if (!id || !canUseSessionForScope(id, scopeKey, seat.id)) continue
+      const uuid = normalizeSessionUuid(id)!
+      const key = runtimeKey(scopeKey, seat.id)
+      const session = findSessionForScopedSeat(scopeKey, seat.id, rt)
+      const prev = previousSessionState.get(uuid)
+      if (session) previousSessionState.set(uuid, session.state)
+      if (prev !== session?.state && session) changed = true
+      if (session?.state === 'working') {
+        anyBusy = true
+        const live = await sessions.readAgentSessionOutput?.(id)
+        const note = live?.ok && live.text?.replace(/\s+/g, ' ').trim().slice(0, 110)
+        if (note && note !== activeTaskNoteBySeat.get(key)) {
+          activeTaskNoteBySeat.set(key, note)
+          changed = true
+        }
+        continue
+      }
+      if (session && session.state !== 'done') {
+        if (optimisticWorkingUntil.delete(key)) changed = true
+        continue
+      }
+      let replyText = ''
+      const last = rt.lastReplyText?.trim() || ''
+      const since = Math.max(rt.lastReplyAt ?? 0, rt.lastDispatchedAt ?? 0)
+      if (session && (!session.updatedAt || session.updatedAt >= since) &&
+          (prev === 'working' || session.lastAssistantMessage?.trim() !== last)) {
+        const output = await sessions.readAgentSessionOutput?.(id)
+        if (output?.state === 'working') { anyBusy = true; continue }
+        const assistant = output?.turns.filter((turn) => turn.role === 'assistant').at(-1)?.text
+        replyText = (assistant || session.lastAssistantMessage || '').trim()
+      }
+      if (!replyText && seat.bindingKind === 'orca-bot' && seat.botName &&
+          (manual || !session || optimisticWorkingUntil.has(key)) && sessions.fetchOfficialBotChatBySessionId) {
+        const chat = await sessions.fetchOfficialBotChatBySessionId(seat.botName, id)
+        if (chat && !chat.home && normalizeSessionUuid(chat.id) === uuid && chat.lastActivityAt >= since) {
+          replyText = chat.lastSaid?.trim() || ''
+        }
+      }
+      if ((replyText && replyText !== last) || (optimisticWorkingUntil.get(key) ?? Infinity) < Date.now()) {
+        if (optimisticWorkingUntil.delete(key)) changed = true
+        activeTaskNoteBySeat.delete(key)
+      }
+      if (isSilentBotReply(replyText) || replyText === last || !canUseSessionForScope(id, scopeKey, seat.id)) continue
+      const now = Date.now()
+      seat.lastReplyText = replyText
+      seat.hasUnreadReply = true
+      seat.lastReplyAt = now
+      changed = true
+      const dept = state.departments.find((d) => d.id === seat.departmentId)
+      stateWithFeed = appendMeetingMessage(stateWithFeed, {
+        id: `meeting_reply_${seat.id}_${now}`,
+        kind: 'employee_report',
+        createdAt: now,
+        seatId: seat.id,
+        authorName: seat.name,
+        authorTitle: seat.title,
+        authorColor: seat.look?.outfitColor,
+        departmentName: dept?.name,
+        isOfficialBot: seat.bindingKind === 'orca-bot',
+        modelLabel: formatModelDisplay(cachedCatalog, seat),
+        content: replyText,
+        dedupKey: `reply:${seat.id}:${replyText.slice(0, 120)}`,
+        unread: true,
+        decisionState: 'pending'
+      })
+      const defaultHandoff =
+        (seat.handoffPolicy === 'auto_handoff' || seat.handoffPolicy === 'cc_and_handoff') &&
+        (seat.lastAutoHandoffAt ?? 0) < now - 5000
+      const shouldHandoff = seat.pendingAutoHandoffOverride ?? defaultHandoff
+      seat.pendingAutoHandoffOverride = null
+      if (shouldHandoff && seat.nextSeatId) {
+        seat.lastAutoHandoffAt = now
+        autoHandoffQueue.push({ scopeKey, fromSeat: { ...seat }, summary: replyText })
+      }
+      addedCount++
+    }
+    if (addedCount) await saveState(scopeKey, stateWithFeed)
+    for (const item of autoHandoffQueue) {
+      if (!item.fromSeat.activeSessionId || !canUseSessionForScope(item.fromSeat.activeSessionId, item.scopeKey, item.fromSeat.id)) continue
+      const saved = projectState(item.scopeKey)
+      const nextTarget = saved.seats.find((s) => s.id === item.fromSeat.nextSeatId)
+      if (!nextTarget) continue
+      const outcome = await dispatchSeat(
+        saved, item.scopeKey,
+        nextTarget,
+        `请承接 ${item.fromSeat.name} 的产出继续推进：\n${item.summary.slice(0, 2000)}`,
+        `自动交接：${item.fromSeat.name} → ${nextTarget.name}`,
+        { upstreamSummary: item.summary.slice(0, 2000), focusWindow: false, handoffFromSeatId: item.fromSeat.id }
+      )
+      if (!outcome.delivered) continue
+      const handoffAt = Date.now()
+      // dispatchSeat saved the recipient's session and its own per-dispatch override.
+      stateWithFeed = appendMeetingMessage(projectState(item.scopeKey), {
+        id: `meeting_handoff_${item.fromSeat.id}_${handoffAt}`,
+        kind: 'handoff',
+        createdAt: handoffAt,
+        seatId: item.fromSeat.id,
+        authorName: '老板指挥台',
+        targetSeatIds: [nextTarget.id],
+        targetNames: [nextTarget.name],
+        content: `自动交接：${item.fromSeat.name} → ${nextTarget.name}`,
+        dedupKey: `handoff:${item.fromSeat.id}:${nextTarget.id}:${handoffAt}`,
+        unread: false,
+        decisionState: 'forwarded'
+      })
+      await saveState(item.scopeKey, stateWithFeed)
+    }
+    return { changed, anyBusy, addedCount }
   }
 
   const pollWorkingSeats = async () => {
@@ -635,85 +919,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     pollInFlight = true
     try {
       await refreshCliData(true)
-      const loaded = await loadState()
-      const hrSync = await syncHrActionsIfAny(loaded)
-      const botLink = await autoLinkOfficialBots(hrSync.state)
-      const state = botLink.state
-      let changed = hrSync.changed || botLink.changed
+      const keys = Object.keys(company.scopes).filter((key) => usable(company.scopes[key].meta))
+      if (!keys.length) return
+      const revision = company.companyRevision
+      const changedScopeKeys = await schedule(null, () => syncCompany(keys[0]))
       let anyBusy = false
-      const nextSeats = [...state.seats]
-      const autoHandoffQueue: { fromSeat: EmployeeSeat; summary: string }[] = []
-      for (const seat of nextSeats) {
-        const seatUuid = normalizeSessionUuid(seat.activeSessionId)
-        if (!seatUuid) continue
-        const session = findSessionForSeat(seat)
-        if (!session) continue
-        if (session.state === 'working') {
-          anyBusy = true
-          // Fetch live tool/step activity so the boss sees WHAT the employee is doing in real time!
-          if (seat.activeSessionId) {
-            const liveRead = await readAgentSessionOutput(seat.activeSessionId)
-            if (liveRead.ok && liveRead.text) {
-              const firstLine = liveRead.text.replace(/\s+/g, ' ').trim().slice(0, 110)
-              if (firstLine) activeTaskNoteBySeat.set(seat.id, firstLine)
-            }
-          }
-        }
-        const prev = previousSessionState.get(seatUuid)
-        previousSessionState.set(seatUuid, session.state)
-        const becameDone = session.state === 'done' && prev === 'working'
-        const hasUnrecordedDone =
-          session.state === 'done' &&
-          !seat.lastReplyText &&
-          Boolean(seat.activeSessionId) &&
-          (session.updatedAt ?? 0) > (seat.lastReplyAt ?? 0)
-        const freshAssistantText =
-          session.state === 'done' &&
-          session.lastAssistantMessage &&
-          session.lastAssistantMessage.trim() !== (seat.lastReplyText ?? '').trim() &&
-          (session.updatedAt ?? 0) > (seat.lastReplyAt ?? 0)
-        if (becameDone || freshAssistantText || hasUnrecordedDone) {
-          optimisticWorkingUntil.delete(seat.id)
-          activeTaskNoteBySeat.delete(seat.id)
-          const output = await readAgentSessionOutput(seat.activeSessionId!)
-          const replyText = (output.ok && output.text ? output.text : session.lastAssistantMessage || '').trim()
-          if (replyText) {
-            const now = Date.now()
-            seat.lastReplyText = replyText
-            seat.hasUnreadReply = true
-            seat.lastReplyAt = now
-            changed = true
-            if (
-              (seat.handoffPolicy === 'auto_handoff' || seat.handoffPolicy === 'cc_and_handoff') &&
-              seat.nextSeatId &&
-              (seat.lastAutoHandoffAt ?? 0) < now - 5000
-            ) {
-              seat.lastAutoHandoffAt = now
-              autoHandoffQueue.push({ fromSeat: { ...seat }, summary: replyText })
-            }
-          }
-        }
-      }
-      if (changed) {
-        const saved = await saveState({ ...state, seats: nextSeats })
-        for (const item of autoHandoffQueue) {
-          const nextTarget = saved.seats.find((s) => s.id === item.fromSeat.nextSeatId)
-          if (!nextTarget) continue
-          await dispatchSeat(
-            saved,
-            nextTarget,
-            `请承接 ${item.fromSeat.name} 的产出继续推进：\n${item.summary.slice(0, 2000)}`,
-            `自动交接：${item.fromSeat.name} → ${nextTarget.name}`,
-            { upstreamSummary: item.summary.slice(0, 2000), focusWindow: false }
-          )
-        }
-        await broadcastUpdate(false)
-      } else if (anyBusy) {
-        await broadcastUpdate(false, true)
-      }
-      if (!anyBusy && Date.now() > recentDispatchUntil) {
-        stopWorkingPoll()
-      }
+      await Promise.all(keys.map((key) => schedule(key, async () => {
+        const scope = company.scopes[key]
+        if (!Object.entries(scope.seatRuntime).some(([id, rt]) => rt.sessionId || optimisticWorkingUntil.has(runtimeKey(key, id)))) return
+        const result = await pollScope(key)
+        if (result.anyBusy) anyBusy = true
+        if (result.changed) changedScopeKeys.add(key)
+      }).catch((error) => orca.log(`项目轮询失败 ${key}: ${String(error)}`))))
+      if (!changedScopeKeys.size && revision !== company.companyRevision) changedScopeKeys.add(keys[0])
+      for (const key of changedScopeKeys) await schedule(key, () => broadcastUpdate(false, key))
+      if (!anyBusy && Date.now() > recentDispatchUntil) stopWorkingPoll()
     } finally {
       pollInFlight = false
     }
@@ -725,7 +945,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     if (!workingPollTimer) {
       workingPollTimer = setInterval(() => {
-        void pollWorkingSeats()
+        void pollWorkingSeats().catch((error) => orca.log(String(error)))
       }, 3000)
       activeWorkingPollStop = stopWorkingPoll
     }
@@ -747,60 +967,156 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  async function loadState(): Promise<CompanyState> {
+  async function loadState() {
     const raw = await orca.storage.get(STATE_STORAGE_KEY)
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      const candidate = raw as unknown as Partial<CompanyState>
-      if (Array.isArray(candidate.departments) && Array.isArray(candidate.seats)) {
-        return ensureFixedHrPresence({
-          version: 1,
-          companyName: candidate.companyName || 'AI 智造公司',
-          activeProjectId: candidate.activeProjectId ?? null,
-          departments: candidate.departments.map((d, idx) => ({
-            ...d,
-            order: typeof d.order === 'number' ? d.order : idx,
-            capacity: clampCapacity(d.capacity)
-          })),
-          seats: candidate.seats.map((s) => ({
-            ...s,
-            rules: Array.isArray(s.rules) ? s.rules : [],
-            hasUnreadReply: Boolean(s.hasUnreadReply),
-            lastReplyText: s.lastReplyText ?? null,
-            lastReplyAt: s.lastReplyAt ?? null
-          })),
-          runs: Array.isArray(candidate.runs) ? candidate.runs : [],
-          updatedAt: typeof candidate.updatedAt === 'number' ? candidate.updatedAt : Date.now()
-        })
-      }
+    const data = raw == null ? createDefaultState((await readSettings()).companyName) : raw as unknown as CompanyState
+    if (!Array.isArray(data.departments) || !Array.isArray(data.seats)) {
+      throw new Error('公司存档格式异常，已停止写入以保护原数据')
     }
-    const { companyName } = await readSettings()
-    return createDefaultState(companyName)
+    const state = ensureFixedHrPresence({
+      ...data,
+      departments: data.departments.map((d, i) => ({ ...d, order: d.order ?? i, capacity: clampCapacity(d.capacity) })),
+      seats: data.seats.map((s) => ({ ...s, rules: s.rules ?? [] }))
+    })
+    const migrate = state.version !== 2 || !state.scopes
+    company = {
+      ...state, version: 2, companyRevision: migrate ? 1 : state.companyRevision ?? 1,
+      scopes: migrate ? {} : state.scopes!, seats: state.seats.map(profile), runs: []
+    }
+    delete company.meetingFeed
+    if (migrate) {
+      const meta = await resolveScopeMeta({}, true)
+      const scope = emptyScope(meta)
+      scope.runs = state.runs ?? []
+      let history = state
+      if (!state.meetingFeed?.length) {
+        history = state.seats
+          .filter((s) => !isSilentBotReply(s.lastReplyText))
+          .sort((a, b) => (a.lastReplyAt ?? 0) - (b.lastReplyAt ?? 0))
+          .reduce((acc, seat) => {
+            const dept = state.departments.find((d) => d.id === seat.departmentId)
+            const txt = (seat.lastReplyText || '').trim()
+            return appendMeetingMessage(acc, {
+              id: `meeting_backfill_${seat.id}`,
+              kind: 'employee_report',
+              createdAt: seat.lastReplyAt ?? Date.now(),
+              seatId: seat.id,
+              authorName: seat.name,
+              authorTitle: seat.title,
+              authorColor: seat.look?.outfitColor,
+              departmentName: dept?.name,
+              isOfficialBot: seat.bindingKind === 'orca-bot',
+              modelLabel: formatModelDisplay(cachedCatalog, seat),
+              content: txt,
+              dedupKey: `reply:${seat.id}:${txt.slice(0, 120)}`,
+              unread: Boolean(seat.hasUnreadReply),
+              decisionState: seat.hasUnreadReply ? 'pending' : 'acknowledged'
+            })
+          }, state)
+      }
+      scope.meetingFeed = (history.meetingFeed ?? []).filter((m) => !isSilentBotReply(m.content))
+        .map((m) => ({ ...m, scopeKey: meta.scopeKey }))
+      for (const seat of state.seats) {
+        const runtime = runtimeOf(seat)
+        if (seat.bindingKind === 'orca-bot') runtime.sessionId = null
+        scope.seatRuntime[seat.id] = runtime
+      }
+      company.scopes[meta.scopeKey] = scope
+    }
+    const repaired = rebuildSessionOwnerIndex(company)
+    if (migrate || repaired) await persist()
   }
 
-  async function saveState(next: CompanyState): Promise<CompanyState> {
-    const stamped: CompanyState = JSON.parse(
-      JSON.stringify({ ...next, updatedAt: Date.now() })
-    ) as CompanyState
-    await orca.storage.set(STATE_STORAGE_KEY, stamped as unknown as JsonValue)
-    return stamped
+  // Only this projection leaves the worker. No other project's runs, replies or handles are included.
+  function projectState(scopeKey: string): CompanyState {
+    const scope = company.scopes[scopeKey]
+    const scopedRulesBySeat = scope.seatRules ?? {}
+    return clean({
+      version: company.version, companyName: company.companyName, companyRevision: company.companyRevision,
+      departments: company.departments, activeProjectId: scope.meta.projectId,
+      meetingFeed: scope.meetingFeed, runs: scope.runs, updatedAt: scope.updatedAt,
+      seats: company.seats.map((seat) => {
+        const rt = scope.seatRuntime[seat.id] ?? runtimeOf(seat)
+        const globalRules = (seat.rules ?? []).map((r) => ({ ...r, ruleScope: 'global' as const }))
+        const projectRules = (scopedRulesBySeat[seat.id] ?? []).map((r) => ({ ...r, ruleScope: 'project' as const }))
+        return { ...seat, rules: [...projectRules, ...globalRules],
+          activeSessionId: rt.sessionId, lastReplyText: rt.lastReplyText,
+          lastReplyAt: rt.lastReplyAt, hasUnreadReply: rt.hasUnreadReply,
+          pendingAutoHandoffOverride: rt.pendingAutoHandoffOverride, lastAutoHandoffAt: rt.lastAutoHandoffAt }
+      })
+    })
+  }
+
+  async function saveState(scopeKey: string, next: CompanyState, forceShared = false) {
+    const scope = company.scopes[scopeKey]
+    scope.seatRules ??= {}
+    const seats = next.seats.map(profile)
+    const sharedChanged = forceShared || company.companyName !== next.companyName ||
+      JSON.stringify(company.departments) !== JSON.stringify(next.departments) ||
+      JSON.stringify(company.seats) !== JSON.stringify(seats)
+    if (sharedChanged) {
+      const prior = new Map(company.seats.map((s) => [s.id, s]))
+      const byId = new Map(seats.map((s) => [s.id, s]))
+      for (const other of Object.values(company.scopes)) {
+        for (const id of Object.keys(other.seatRuntime)) {
+          const current = byId.get(id)
+          const old = prior.get(id)
+          if (!current || current.bindingKind !== old?.bindingKind || current.botId !== old?.botId) {
+            const key = runtimeKey(other.meta.scopeKey, id)
+            optimisticWorkingUntil.delete(key)
+            activeTaskNoteBySeat.delete(key)
+            const rt = other.seatRuntime[id]
+            if (!current) {
+              delete other.seatRuntime[id]
+              if (other.seatRules) delete other.seatRules[id]
+            } else {
+              rt.sessionId = null
+              rt.pendingAutoHandoffOverride = null
+            }
+          }
+        }
+      }
+      company.companyName = next.companyName
+      company.departments = next.departments
+      company.seats = seats
+      company.companyRevision++
+    }
+    for (const seat of next.seats) {
+      const previous = scope.seatRuntime[seat.id]
+      // Session handles can only be changed by recordDelivery or explicit reset/model-switch, never by a profile edit.
+      const rt = runtimeOf(seat, previous)
+      rt.sessionId = previous?.sessionId ?? null
+      rt.activeHandoffFromSeatId =
+        rt.hasUnreadReply || working(scopeKey, seat.id) ? (previous?.activeHandoffFromSeatId ?? null) : null
+      scope.seatRuntime[seat.id] = rt
+      const projectRules = (seat.rules ?? [])
+        .filter((r) => r.ruleScope === 'project')
+        .map((r) => ({ ...r, ruleScope: 'project' as const }))
+      if (projectRules.length > 0) scope.seatRules[seat.id] = projectRules
+      else delete scope.seatRules[seat.id]
+    }
+    scope.meetingFeed = (next.meetingFeed ?? []).map((m) => ({ ...m, scopeKey }))
+    scope.runs = next.runs
+    scope.updatedAt = company.updatedAt = Date.now()
+    await persist()
+    return projectState(scopeKey)
   }
 
   async function refreshCliData(force = false): Promise<void> {
     const hasModels = cachedCatalog.some((a) => a.models.length > 0)
     const stale = Date.now() - lastCliFetchAt > 15000
-    if (!force && hasModels && !stale) {
+    if (!force && (hasModels || lastCliFetchAt) && !stale) {
       return
     }
     if (inflightCliRefresh) {
       return inflightCliRefresh
     }
     inflightCliRefresh = (async () => {
-      const worktrees = await fetchWorktreePs()
-      const [botsRes, catRes, sessions] = await Promise.all([
-        fetchOfficialBots(worktrees),
-        fetchAgentCatalog(),
-        fetchRunningAgentSessions()
-      ])
+      const worktrees = await sessions.fetchWorktreePs?.() ?? []
+      // Limit simultaneous CLI processes on Windows.
+      const botsRes = await sessions.fetchOfficialBots?.(worktrees) ?? { bots: [], warning: null }
+      const catRes = await sessions.fetchAgentCatalog?.() ?? { catalog: [], warning: null }
+      const runningSessions = await sessions.fetchRunningAgentSessions()
       cachedWorktrees = worktrees
       if (botsRes.bots.length > 0 || !botsRes.warning) {
         cachedBots = botsRes.bots
@@ -810,7 +1126,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       } else if (cachedCatalog.length === 0 && catRes.catalog.length > 0) {
         cachedCatalog = catRes.catalog
       }
-      cachedSessions = sessions
+      cachedSessions = runningSessions
       cliWarning = catRes.warning || botsRes.warning
       lastCliFetchAt = Date.now()
     })().finally(() => {
@@ -819,7 +1135,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return inflightCliRefresh
   }
 
-  async function hydrateSeatsWithRealModels(state: CompanyState): Promise<CompanyState> {
+  async function hydrateSeatsWithRealModels(scopeKey: string, state: CompanyState): Promise<CompanyState> {
     if (!cachedCatalog.some((a) => a.models.length > 0) || state.seats.length === 0) {
       return state
     }
@@ -838,65 +1154,81 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!changed) {
       return state
     }
-    return saveState({ ...state, seats: nextSeats })
+    return saveState(scopeKey, { ...state, seats: nextSeats })
   }
 
-  async function updateStatusBar(liveSeats: readonly LiveSeatView[]): Promise<void> {
+  async function updateStatusBar(
+    liveSeats: readonly LiveSeatView[],
+    scopes: readonly import('./protocol').ScopeSummary[] = []
+  ): Promise<void> {
     if (!orca.host.has('statusBar.update')) return
-    const busy = liveSeats.filter((s) => s.liveStatus === 'working').length
-    const replied = liveSeats.filter((s) => s.liveStatus === 'replied').length
+    const totalBusy = scopes.reduce((sum, s) => sum + (s.workingCount || 0), 0) ||
+      liveSeats.filter((s) => s.liveStatus === 'working').length
+    const totalUnread = scopes.reduce((sum, s) => sum + (s.unreadCount || 0), 0)
     const approval = liveSeats.filter((s) => s.liveStatus === 'approval').length
     let text = '公司大厅'
     let tone: 'accent' | 'warning' | 'success' = 'accent'
     if (approval > 0) {
       text = `公司大厅 · ${approval} 待审批`
       tone = 'warning'
-    } else if (busy > 0) {
-      text = `公司大厅 · ${busy} 忙碌`
+    } else if (totalBusy > 0 && totalUnread > 0) {
+      text = `公司大厅 · ${totalBusy} 忙碌 · ${totalUnread} 待处理`
       tone = 'success'
-    } else if (replied > 0) {
-      text = `公司大厅 · ${replied} 新回复`
+    } else if (totalBusy > 0) {
+      text = `公司大厅 · ${totalBusy} 忙碌`
+      tone = 'success'
+    } else if (totalUnread > 0) {
+      text = `公司大厅 · ${totalUnread} 待处理`
       tone = 'success'
     } else if (liveSeats.length > 0) {
       text = `公司大厅 (${liveSeats.length})`
     }
+    const activeLines = scopes
+      .filter((s) => s.workingCount > 0 || s.unreadCount > 0)
+      .map((s) => {
+        const parts: string[] = []
+        if (s.workingCount > 0) parts.push(`${s.workingCount} 忙`)
+        if (s.unreadCount > 0) parts.push(`${s.unreadCount} 待处理`)
+        return `${s.workspaceName}: ${parts.join(' · ')}`
+      })
+    const tooltip = activeLines.length > 0
+      ? `打开 2.5D 公司大厅 (${activeLines.join(' | ')})`
+      : '打开 2.5D 公司大厅'
     await orca.host
-      .call('statusBar.update', { id: 'company-hall-btn', text, tone, tooltip: '打开 2.5D 公司大厅' })
+      .call('statusBar.update', { id: 'company-hall-btn', text, tone, tooltip: tooltip.slice(0, 250) })
       .catch(() => {})
   }
 
-  async function buildSnapshot(refreshCli = false): Promise<StudioSnapshot> {
-    if (refreshCli) {
-      await refreshCliData(true)
-    } else if (!cachedCatalog.some((a) => a.models.length > 0)) {
-      await refreshCliData(false)
-    } else if (Date.now() - lastCliFetchAt > 15000) {
-      void refreshCliData(true)
-        .then(() => broadcastUpdate(false))
-        .catch(() => {})
-    }
-    const rawState = await loadState()
-    const hrSynced = await syncHrActionsIfAny(rawState)
-    const botLinked = await autoLinkOfficialBots(hrSynced.state)
-    const state = await hydrateSeatsWithRealModels(botLinked.state)
-    const { employeesRoot } = await readSettings()
+  function working(scopeKey: string, seatId: string) {
+    const rt = company.scopes[scopeKey]?.seatRuntime[seatId]
+    if (!rt?.sessionId || !canUseSessionForScope(rt.sessionId, scopeKey, seatId)) return false
+    return findSessionForScopedSeat(scopeKey, seatId, rt)?.state === 'working' ||
+      (optimisticWorkingUntil.get(runtimeKey(scopeKey, seatId)) ?? 0) > Date.now()
+  }
 
-    const [wsRes, projRes, ctxRes] = await Promise.all([
-      orca.host.has('workspace.list')
-        ? orca.host.call('workspace.list', { includeStatus: true }).catch(() => null)
-        : Promise.resolve(null),
-      orca.host.has('project.list')
-        ? orca.host.call('project.list').catch(() => null)
-        : Promise.resolve(null),
-      orca.host.has('workspace.readContext')
-        ? orca.host.call('workspace.readContext').catch(() => null)
-        : Promise.resolve(null)
-    ])
-
-    const workspaces = wsRes?.workspaces ?? []
-    const projects: ProjectSummary[] = (projRes?.projects ?? [])
-      .filter((p) => !p.hidden)
-      .map((p) => ({ id: p.id, name: p.name, path: p.path, kind: p.kind }))
+  async function buildSnapshot(refreshCli: boolean, scopeKey: string, syncRules = false): Promise<StudioSnapshot> {
+    if (refreshCli) await refreshCliData(true)
+    const state = projectState(scopeKey)
+    const scope = company.scopes[scopeKey]
+    const activeScope = scope.meta
+    const [{ employeesRoot }, { projects, known, live, focused }] = await Promise.all([readSettings(), listScopes()])
+    const liveKeys = new Set(live.map((m) => m.scopeKey))
+    const scopes = await Promise.all(
+      [...known.values()].map(async (meta) => {
+        const other = company.scopes[meta.scopeKey]
+        let pathMissing = false
+        if (meta.workspacePath && !liveKeys.has(meta.scopeKey) && meta.scopeKey !== scopeKey) {
+          pathMissing = await stat(meta.workspacePath).then(() => false, () => true)
+        }
+        return {
+          ...meta,
+          unreadCount: other?.meetingFeed.filter((m) => m.unread).length ?? 0,
+          messageCount: other?.meetingFeed.length ?? 0,
+          workingCount: state.seats.filter((s) => working(meta.scopeKey, s.id)).length,
+          pathMissing
+        }
+      })
+    )
 
     const awaitingBossSeatIds = new Set<string>()
     for (const run of state.runs) {
@@ -911,97 +1243,84 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     let rulesMergedChanged = false
     const syncedSeats: EmployeeSeat[] = []
 
-    for (const seat of state.seats) {
+    const seatFiles = await Promise.all(state.seats.map((seat) => {
+      const homeDir = resolveSeatHomeDir(seat, employeesRoot)
+      return Promise.all([
+        listInstalledSkillsForHome(homeDir),
+        syncRules ? readDiskRulesForHome(homeDir) : [],
+        readMemoryFilesForHome(homeDir),
+        readProjectMemoryForHome(homeDir, activeScope)
+      ])
+    }))
+    for (const [index, seat] of state.seats.entries()) {
       const dept = deptById.get(seat.departmentId) ?? state.departments[0]
       if (!dept) {
         syncedSeats.push(seat)
         continue
       }
       const homeDir = resolveSeatHomeDir(seat, employeesRoot)
-      const [installedSkills, diskRules, memInfo] = await Promise.all([
-        listInstalledSkillsForHome(homeDir),
-        readDiskRulesForHome(homeDir),
-        readMemoryFilesForHome(homeDir)
-      ])
-      const { merged: mergedRules, changed: seatRulesChanged } = mergeSeatRulesWithDisk(
-        seat.rules,
-        diskRules
+      const [installedSkills, diskRules, memInfo, projectMemory] = seatFiles[index]
+      const currentProjectRules = (seat.rules ?? []).filter((r) => r.ruleScope === 'project')
+      const currentGlobalRules = (seat.rules ?? []).filter((r) => r.ruleScope !== 'project')
+      const { merged: mergedGlobalRules, changed: seatRulesChanged } = mergeSeatRulesWithDisk(
+        currentGlobalRules,
+        diskRules.map((r) => ({ ...r, ruleScope: 'global' as const }))
       )
-      const effectiveSeat = seatRulesChanged ? { ...seat, rules: mergedRules } : seat
+      const effectiveSeat = seatRulesChanged
+        ? { ...seat, rules: [...currentProjectRules, ...mergedGlobalRules] }
+        : seat
       syncedSeats.push(effectiveSeat)
       if (seatRulesChanged) {
         rulesMergedChanged = true
-        void ensureEmployeeHomeFiles(homeDir, effectiveSeat).catch(() => {})
+        void ensureEmployeeHomeFiles(homeDir, { ...effectiveSeat, rules: mergedGlobalRules }).catch(() => {})
       }
 
-      const sessionMatch = findSessionForSeat(effectiveSeat)
-      const sessionUuid = normalizeSessionUuid(effectiveSeat.activeSessionId)
-      if (sessionUuid && sessionMatch?.state) {
-        previousSessionState.set(sessionUuid, sessionMatch.state)
-      }
-
-      // Only use workspace-wide status for dedicated Bot workspaces, never shared code workspaces
-      const matchedWs =
-        effectiveSeat.bindingKind === 'orca-bot'
-          ? workspaces.find(
-              (w) =>
-                (effectiveSeat.workspaceId && w.id === effectiveSeat.workspaceId) ||
-                (effectiveSeat.workspacePath &&
-                  normalizePathKey(w.path) === normalizePathKey(effectiveSeat.workspacePath))
-            )
-          : undefined
-      const eventStatus = matchedWs ? liveStatusByWorkspace.get(matchedWs.id) : undefined
-      const isOptimisticWorking = (optimisticWorkingUntil.get(effectiveSeat.id) ?? 0) > Date.now()
+      const sessionMatch = findSessionForScopedSeat(scopeKey, seat.id, scope.seatRuntime[seat.id])
+      const key = runtimeKey(scopeKey, seat.id)
+      const isOptimisticWorking = working(scopeKey, seat.id)
+      const busyInOtherScopes = scopes.filter((m) => m.scopeKey !== scopeKey && working(m.scopeKey, seat.id))
+        .map((m) => m.workspaceName)
 
       let liveStatus: LiveSeatStatus = 'idle'
-      let liveBubbleText = effectiveSeat.roleId === 'hr' ? '全能人事官' : '待命'
+      let liveBubbleText = '待命'
       let liveActivityText: string | null = null
-      const fullReply =
-        (effectiveSeat.lastReplyText || sessionMatch?.lastAssistantMessage || '').trim() || null
+      const candidate = (effectiveSeat.lastReplyText || sessionMatch?.lastAssistantMessage || '').trim()
+      const fullReply = isSilentBotReply(candidate) ? null : candidate
 
       if (awaitingBossSeatIds.has(effectiveSeat.id)) {
         liveStatus = 'approval'
         liveBubbleText = '待审批'
       } else if (
         sessionMatch?.state === 'blocked' ||
-        sessionMatch?.state === 'waiting' ||
-        eventStatus?.state === 'blocked' ||
-        eventStatus?.state === 'waiting' ||
-        matchedWs?.status?.state === 'permission'
+        sessionMatch?.state === 'waiting'
       ) {
         liveStatus = 'approval'
         liveBubbleText = '待审批'
-      } else if (
-        sessionMatch?.state === 'working' ||
-        eventStatus?.state === 'working' ||
-        matchedWs?.status?.state === 'working' ||
-        isOptimisticWorking
-      ) {
+      } else if (isOptimisticWorking) {
         liveStatus = 'working'
         liveBubbleText = effectiveSeat.roleId === 'hr' ? '执行人事中…' : '工作中…'
         liveActivityText =
-          activeTaskNoteBySeat.get(effectiveSeat.id) ||
+          activeTaskNoteBySeat.get(key) ||
           sessionMatch?.title ||
           (effectiveSeat.roleId === 'hr' ? '正在执行招人、配技能或组织安排…' : '正在后台专注处理任务…')
         ensureWorkingPoll()
-      } else if (fullReply) {
-        liveStatus = effectiveSeat.hasUnreadReply ? 'replied' : 'done'
-        liveBubbleText = effectiveSeat.hasUnreadReply ? '已回复 · 点看' : '已完成 · 点看'
+      } else if (fullReply && effectiveSeat.hasUnreadReply) {
+        liveStatus = 'replied'
+        liveBubbleText = '已回复 · 点看'
       } else if (sessionMatch?.state === 'done' && effectiveSeat.activeSessionId && !effectiveSeat.lastReplyText) {
         // Session just finished before poll read its output — kick poll once to hydrate full result!
-        liveStatus = 'done'
-        liveBubbleText = '已完成 · 点看'
+        liveStatus = 'idle'
+        liveBubbleText = '待命'
         ensureWorkingPoll(8000)
-      } else if (effectiveSeat.roleId === 'hr' && !sessionMatch) {
-        liveStatus = 'meta'
-        liveBubbleText = '全能人事官'
-      } else if (sessionMatch?.state === 'done' || matchedWs?.status?.state === 'done') {
-        liveStatus = 'done'
-        liveBubbleText = '已完成'
       }
 
+      const sessionUuid = normalizeSessionUuid(effectiveSeat.activeSessionId)
+      const compactSessionId = sessionUuid ? sessionUuid.replace(/[^a-z0-9]/gi, '') : ''
       liveSeats.push({
         seat: effectiveSeat,
+        scopedSessionId: effectiveSeat.activeSessionId,
+        scopedSessionShortId: compactSessionId ? compactSessionId.slice(-6) : null,
+        busyInOtherScopes, hasProjectMemory: projectMemory.hasContent,
         department: dept,
         liveStatus,
         liveBubbleText,
@@ -1017,36 +1336,60 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       })
     }
 
-    const finalState = rulesMergedChanged ? await saveState({ ...state, seats: syncedSeats }) : state
+    const finalState = rulesMergedChanged ? await saveState(scopeKey, { ...state, seats: syncedSeats }) : state
+
+    const seatById = new Map(finalState.seats.map((s) => [s.id, s]))
+    const activeHandoffs: ActiveHandoffLink[] = []
+    for (const ls of liveSeats) {
+      if (ls.liveStatus !== 'working' && ls.liveStatus !== 'replied' && ls.liveStatus !== 'approval') continue
+      const fromId = scope.seatRuntime[ls.seat.id]?.activeHandoffFromSeatId
+      if (!fromId || fromId === ls.seat.id) continue
+      const fromSeat = seatById.get(fromId)
+      if (!fromSeat) continue
+      activeHandoffs.push({
+        fromSeatId: fromSeat.id,
+        toSeatId: ls.seat.id,
+        policy: fromSeat.handoffPolicy
+      })
+    }
 
     const assignedBotIds = new Set(
       finalState.seats.filter((s) => s.bindingKind === 'orca-bot' && s.botId).map((s) => s.botId!)
     )
     const unassignedBots = cachedBots.filter((b) => !assignedBotIds.has(b.id))
 
-    await updateStatusBar(liveSeats)
+    if (!focused || focused.scopeKey === scopeKey) void updateStatusBar(liveSeats, scopes)
 
-    return JSON.parse(
+    const snap = JSON.parse(
       JSON.stringify({
-        state: finalState,
+        state: finalState, scopeKey, scopes, activeHandoffs, activeScope, companyRevision: company.companyRevision,
         liveSeats,
         officialBots: cachedBots,
         unassignedBots,
         agentCatalog: cachedCatalog,
         projects,
-        activeWorkspaceName: ctxRes?.displayName ?? null,
+        activeWorkspaceName: activeScope.workspaceName,
         cliAvailable: cachedCatalog.some((a) => a.models.length > 0),
         cliExecutable: resolveOrcaExecutable(),
-        cliWarning
+        cliWarning,
+        meetingUnreadCount: meetingUnreadCount(finalState)
       })
     ) as StudioSnapshot
+    recentSnapshots.set(scopeKey, snap)
+    return snap
   }
 
-  async function broadcastUpdate(refreshCli = false, skipIfUnchanged = false): Promise<StudioSnapshot> {
-    const snap = await buildSnapshot(refreshCli)
+  async function broadcastUpdate(refreshCli: boolean, scopeKey: string, skipIfUnchanged = false): Promise<StudioSnapshot> {
+    const snap = await buildSnapshot(refreshCli, scopeKey)
+    const feed = snap.state.meetingFeed ?? []
+    const lastMsg = feed.length > 0 ? feed[feed.length - 1] : null
     const sig = JSON.stringify({
-      u: snap.state.updatedAt,
+      u: snap.state.updatedAt, revision: snap.companyRevision,
       p: snap.state.activeProjectId,
+      mf: feed.length,
+      ml: lastMsg?.id ?? '',
+      mu: snap.meetingUnreadCount,
+      ho: (snap.activeHandoffs ?? []).map((h) => [h.fromSeatId, h.toSeatId, h.policy]),
       seats: snap.liveSeats.map((s) => [
         s.seat.id,
         s.liveStatus,
@@ -1057,146 +1400,149 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         s.installedSkills.length
       ])
     })
-    if (skipIfUnchanged && sig === lastBroadcastSig) {
+    if (skipIfUnchanged && sig === lastBroadcastSig.get(scopeKey)) {
       return snap
     }
-    lastBroadcastSig = sig
+    lastBroadcastSig.set(scopeKey, sig)
     orca.panels.post('studio.updated', snap)
     return snap
   }
 
-  async function openHallInMainEditor(): Promise<{ opened: boolean; message: string }> {
-    if (!orca.host.has('workspace.list') || !orca.host.has('editor.open')) {
-      return { opened: false, message: '当前环境不支持打开大厅编辑器' }
-    }
-    const [ctx, wsList] = await Promise.all([
-      orca.host.call('workspace.readContext').catch(() => null),
-      orca.host.call('workspace.list').catch(() => ({ workspaces: [], truncated: false }))
+  type Workspace = { id?: string | null; path: string; botHome?: boolean; bot?: unknown }
+  function isBotHomeWorkspace(ws: Workspace) {
+    const matches = (id?: string | null, home?: string | null) =>
+      Boolean((id && ws.id === id) || (home && ws.path &&
+        (normalizePathKey(home) === normalizePathKey(ws.path) ||
+          normalizePathKey(ws.path).startsWith(normalizePathKey(home) + '/'))))
+    return Boolean(ws.botHome || ws.bot || isBotHomePath(ws.path) ||
+      cachedWorktrees.some((w) => (w.botHome || w.bot) && matches(w.worktreeId, w.path)) ||
+      cachedBots.some((b) => matches(b.workspaceId, b.homePath)) ||
+      company?.seats.some((s) => s.bindingKind === 'orca-bot' && matches(s.botFolderWorkspaceId, s.botHomePath)))
+  }
+
+  function usable(meta: ProjectScopeMeta) {
+    return !isBotHomeWorkspace({ id: meta.workspaceId, path: meta.workspacePath }) &&
+      (!meta.workspacePath || (path.isAbsolute(meta.workspacePath) && makeWorkspaceScopeKey(meta.workspacePath) === meta.scopeKey))
+  }
+
+  async function listScopes() {
+    const [wsRes, projRes, ctx] = await Promise.all([
+      orca.host.has('workspace.list') ? orca.host.call('workspace.list').catch(() => null) : null,
+      orca.host.has('project.list') ? orca.host.call('project.list').catch(() => null) : null,
+      orca.host.has('workspace.readContext') ? orca.host.call('workspace.readContext').catch(() => null) : null
     ])
-    const localWorkspaces = wsList.workspaces.filter((w) => !w.hostId || w.hostId === 'local')
-    const target =
-      (ctx?.workspaceId ? localWorkspaces.find((w) => w.id === ctx.workspaceId) : undefined) ??
-      localWorkspaces[0]
-    if (!target) return { opened: false, message: '请先打开本地项目' }
-    const absFile = path.join(target.path, HALL_FILE_REL)
-    try {
-      await stat(absFile)
-    } catch {
+    const local = (w: Workspace & { hostId?: string | null }) =>
+      (!w.hostId || w.hostId === 'local') && !isBotHomeWorkspace(w)
+    const workspaces = (wsRes?.workspaces ?? []).filter((w) => local(w) && w.path && path.isAbsolute(w.path))
+    const projects: ProjectSummary[] = (projRes?.projects ?? []).filter((p) => !p.hidden && local(p) &&
+      (!p.path || path.isAbsolute(p.path)) && !(wsRes?.workspaces ?? []).some((w) =>
+        isBotHomeWorkspace(w) && (w.projectId === p.id || (p.path && w.path && normalizePathKey(w.path) === normalizePathKey(p.path)))))
+      .map(({ id, name, path, kind }) => ({ id, name, path, kind }))
+    const known = new Map<string, ProjectScopeMeta>()
+    for (const ws of workspaces) {
+      const scopeKey = makeWorkspaceScopeKey(ws.path)
+      const project = projects.find((p) => p.path && makeWorkspaceScopeKey(p.path) === scopeKey)
+      known.set(scopeKey, { scopeKey, workspaceId: ws.id, projectId: ws.projectId ?? project?.id ?? null,
+        workspaceName: ws.name, workspacePath: ws.path, kind: ws.kind })
+    }
+    for (const p of projects) {
+      const scopeKey = p.path ? makeWorkspaceScopeKey(p.path) : 'proj:' + p.id
+      if (!known.has(scopeKey)) known.set(scopeKey, { scopeKey, workspaceId: null,
+        projectId: p.id, workspaceName: p.name, workspacePath: p.path || '', kind: p.kind })
+    }
+    const live = [...known.values()]
+    for (const { meta } of Object.values(company?.scopes ?? {})) {
+      if (usable(meta) && !known.has(meta.scopeKey)) known.set(meta.scopeKey, meta)
+    }
+    return { known, live, workspaces, projects, focused: live.find((m) => m.workspaceId && m.workspaceId === ctx?.workspaceId) }
+  }
+
+  async function resolveScopeMeta(input: ScopeInput = {}, legacy = false): Promise<ProjectScopeMeta> {
+    const { known, live, focused } = await listScopes()
+    const byProject = (id?: string | null) => id ? live.find((m) => m.projectId === id) : undefined
+    const active = byProject(company?.activeProjectId)
+    if (legacy) return active ?? focused ?? defaultMeta
+    if (input.scopeKey) {
+      const found = known.get(input.scopeKey)
+      if (!found) throw new Error('项目已失效或属于 Bot Home，已拒绝跨项目回退')
+      return found
+    }
+    const hint = input.scopeHint
+    if (hint) {
+      const keyed = hint.scopeKey && known.get(hint.scopeKey)
+      if (keyed) {
+        if (hint.workspacePath && makeWorkspaceScopeKey(hint.workspacePath) !== keyed.scopeKey) {
+          throw new Error('大厅文件的项目路径与作用域不一致')
+        }
+        return keyed
+      }
+      if (hint.workspacePath) {
+        const scopeKey = makeWorkspaceScopeKey(hint.workspacePath)
+        const meta = known.get(scopeKey) ?? { scopeKey, workspacePath: hint.workspacePath,
+          workspaceName: hint.workspaceName || hint.workspace || path.basename(hint.workspacePath),
+          workspaceId: null, projectId: hint.projectId ?? null }
+        if (!usable(meta) || (hint.scopeKey && hint.scopeKey !== scopeKey)) throw new Error('无效的大厅项目路径')
+        return meta
+      }
+      if (hint.scopeKey?.startsWith('ws:')) throw new Error('无法找到指定的项目工作区')
+      const byId = live.find((m) => m.workspaceId && m.workspaceId === hint.workspaceId) ?? byProject(hint.projectId)
+      if (byId) return byId
+      const name = hint.workspaceName || hint.workspace
+      const named = live.filter((m) => m.workspaceName === name)
+      if (named.length === 1) return named[0]
+      if (hint.projectId && !live.length && !name && !hint.scopeKey) {
+        return { ...defaultMeta, scopeKey: 'proj:' + hint.projectId, projectId: hint.projectId, workspaceName: hint.projectId }
+      }
+      if (name || hint.scopeKey || hint.projectId || hint.workspaceId) throw new Error('无法唯一定位大厅，请从对应项目重新打开')
+    }
+    return focused ?? active ?? live[0] ?? defaultMeta
+  }
+
+  function resolveWorktreeForScope(scopeKey: string) {
+    const meta = company.scopes[scopeKey]?.meta
+    if (!meta?.workspacePath || !usable(meta)) return null
+    const wt = cachedWorktrees.find((w) => !w.botHome && !w.bot && makeWorkspaceScopeKey(w.path) === scopeKey)
+    return { ...meta, selector: wt?.addressWorktree || `path:${meta.workspacePath}` }
+  }
+
+  async function workspaceRoot(scopeKey: string) {
+    const target = resolveWorktreeForScope(scopeKey)
+    if (!target || isBotHomeWorkspace({ path: await realpath(target.workspacePath) })) {
+      throw new Error('未找到可用的本地项目目录，已拒绝跨项目访问')
+    }
+    return target.workspacePath
+  }
+
+  async function openHallInMainEditor(input: ScopeTarget = {}): Promise<{ opened: boolean; message: string }> {
+    if (!orca.host.has('editor.open')) return { opened: false, message: '当前环境不支持打开大厅编辑器' }
+    const { workspaces, focused } = await listScopes()
+    const target = input.workspaceId ? workspaces.find((w) => w.id === input.workspaceId)
+      : input.scopeKey ? workspaces.find((w) => makeWorkspaceScopeKey(w.path) === input.scopeKey)
+      : input.projectId ? workspaces.find((w) => w.projectId === input.projectId)
+      : workspaces.find((w) => w.id === focused?.workspaceId) ?? workspaces[0]
+    if (!target || (input.scopeKey && makeWorkspaceScopeKey(target.path) !== input.scopeKey) ||
+        isBotHomeWorkspace({ path: await realpath(target.path) })) {
+      return { opened: false, message: '请先打开对应的本地代码工作区' }
+    }
+    const absFile = await assertLocalPath(target.path, ...HALL_FILE_REL.split('/'))
+    const old = await readFile(absFile, 'utf8').catch((err) => {
+      if (err.code !== 'ENOENT') throw err
+      return ''
+    })
+    const previous = old.trim() ? JSON.parse(old.replace(/^\uFEFF/, '')) : {}
+    const anchor = { ...previous, schema: 'company-studio/v2', scopeKey: makeWorkspaceScopeKey(target.path),
+      workspaceId: target.id, projectId: target.projectId ?? null, workspaceName: target.name,
+      workspacePath: target.path, createdAt: previous.createdAt || new Date().toISOString() }
+    if (JSON.stringify(anchor) !== JSON.stringify(previous)) {
       await mkdir(path.dirname(absFile), { recursive: true })
-      await writeFile(
-        absFile,
-        JSON.stringify(
-          { schema: 'company-studio/v1', workspace: target.name, createdAt: new Date().toISOString() },
-          null,
-          2
-        ) + '\n',
-        'utf8'
-      )
+      await writeFile(absFile, JSON.stringify(anchor, null, 2) + '\n', 'utf8')
     }
     await orca.host.call('editor.open', { workspaceId: target.id, path: HALL_FILE_REL })
     return { opened: true, message: `已打开 2.5D 公司大厅 (${target.name})` }
   }
 
-  async function resolveWorktreeSelectorForSeat(seat: EmployeeSeat): Promise<{
-    selector: string
-    workspaceId?: string
-    workspaceName: string
-    workspacePath?: string
-  } | null> {
-    await refreshCliData(false)
-    const [wsList, projList, ctx, currentState] = await Promise.all([
-      orca.host.has('workspace.list')
-        ? orca.host.call('workspace.list').catch(() => ({ workspaces: [] }))
-        : Promise.resolve({ workspaces: [] }),
-      orca.host.has('project.list')
-        ? orca.host.call('project.list').catch(() => ({ projects: [] }))
-        : Promise.resolve({ projects: [] }),
-      orca.host.has('workspace.readContext')
-        ? orca.host.call('workspace.readContext').catch(() => null)
-        : Promise.resolve(null),
-      loadState()
-    ])
-
-    const localWs = wsList.workspaces.filter((w) => !w.hostId || w.hostId === 'local')
-    const selectedProjectId = seat.projectId || currentState.activeProjectId
-    const boundProj = selectedProjectId
-      ? projList.projects.find((p) => p.id === selectedProjectId)
-      : undefined
-    const targetWs =
-      (selectedProjectId ? localWs.find((w) => w.projectId === selectedProjectId) : undefined) ??
-      (boundProj
-        ? localWs.find((w) => normalizePathKey(w.path) === normalizePathKey(boundProj.path))
-        : undefined) ??
-      (seat.workspaceId ? localWs.find((w) => w.id === seat.workspaceId) : undefined) ??
-      (ctx?.workspaceId ? localWs.find((w) => w.id === ctx.workspaceId) : undefined) ??
-      localWs[0]
-
-    if (targetWs) {
-      const psMatch = cachedWorktrees.find(
-        (w) => normalizePathKey(w.path) === normalizePathKey(targetWs.path)
-      )
-      return {
-        selector: psMatch?.addressWorktree || `path:${targetWs.path}`,
-        workspaceId: targetWs.id,
-        workspaceName: targetWs.name,
-        workspacePath: targetWs.path
-      }
-    }
-
-    if (boundProj?.path) {
-      return {
-        selector: `path:${boundProj.path}`,
-        workspaceName: boundProj.name,
-        workspacePath: boundProj.path
-      }
-    }
-
-    const firstPs =
-      cachedWorktrees.find((w) => !w.addressWorktree.startsWith('folder:')) ?? cachedWorktrees[0]
-    if (firstPs) {
-      return {
-        selector: firstPs.addressWorktree,
-        workspaceName: firstPs.displayName || firstPs.path,
-        workspacePath: firstPs.path
-      }
-    }
-    return null
-  }
-
-  async function resolveWorkspaceRootForSeatId(seatId?: string): Promise<string | null> {
-    const cur = await loadState()
-    const seat = seatId ? cur.seats.find((s) => s.id === seatId) : undefined
-    if (seat) {
-      const resolved = await resolveWorktreeSelectorForSeat(seat)
-      if (resolved?.workspacePath) return resolved.workspacePath
-    }
-    const [wsList, projList, ctx] = await Promise.all([
-      orca.host.has('workspace.list')
-        ? orca.host.call('workspace.list').catch(() => ({ workspaces: [] }))
-        : Promise.resolve({ workspaces: [] }),
-      orca.host.has('project.list')
-        ? orca.host.call('project.list').catch(() => ({ projects: [] }))
-        : Promise.resolve({ projects: [] }),
-      orca.host.has('workspace.readContext')
-        ? orca.host.call('workspace.readContext').catch(() => null)
-        : Promise.resolve(null)
-    ])
-    const localWs = wsList.workspaces.filter((w) => !w.hostId || w.hostId === 'local')
-    if (cur.activeProjectId) {
-      const proj = projList.projects.find((p) => p.id === cur.activeProjectId)
-      if (proj?.path) return proj.path
-      const ws = localWs.find((w) => w.projectId === cur.activeProjectId)
-      if (ws?.path) return ws.path
-    }
-    if (ctx?.workspaceId) {
-      const ws = localWs.find((w) => w.id === ctx.workspaceId)
-      if (ws?.path) return ws.path
-    }
-    return localWs[0]?.path ?? projList.projects[0]?.path ?? null
-  }
-
   async function dispatchSeat(
-    state: CompanyState,
+    state: CompanyState, scopeKey: string,
     seat: EmployeeSeat,
     prompt: string,
     taskTitle: string,
@@ -1204,9 +1550,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       upstreamSummary?: string
       bossFeedback?: string
       newSession?: boolean
+      autoHandoff?: boolean | null
       focusWindow?: boolean
       attachments?: readonly ComposerAttachment[]
       hrTargetSeat?: EmployeeSeat | null
+      handoffFromSeatId?: string | null
     }
   ): Promise<DispatchOutcome> {
     const dept = state.departments.find((d) => d.id === seat.departmentId)
@@ -1215,15 +1563,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       : null
     const { employeesRoot } = await readSettings()
     const homeDir = resolveSeatHomeDir(seat, employeesRoot)
-    const [installedSkills, resolvedTarget] = await Promise.all([
-      listInstalledSkillsForHome(homeDir),
-      resolveWorktreeSelectorForSeat(seat)
-    ])
+    const scope = company.scopes[scopeKey]
+    const scopeMeta = scope.meta
+    const existing = scope.seatRuntime[seat.id]?.sessionId
+    if (existing && !canUseSessionForScope(existing, scopeKey, seat.id)) {
+      return { delivered: false, detail: '已阻止跨项目会话复用' }
+    }
+    let folder = seat.botFolderWorkspaceId
+    if (seat.bindingKind === 'orca-bot') {
+      if (!folder) await refreshCliData(true)
+      const bot = cachedBots.find((b) => b.id === seat.botId)
+      folder = bot?.workspaceId || folder
+      if (!seat.botName || !folder || !/^folder:\S+$/.test(folder)) {
+        return { delivered: false, detail: '未定位到官方 Bot 的专属文件夹工作区，已按项目隔离红线拒绝回退到共享主聊天，请刷新同步官方 Bot。' }
+      }
+    }
+    const resolvedTarget = resolveWorktreeForScope(scopeKey)
+    if (!resolvedTarget) return { delivered: false, detail: '未找到可用的本地项目工作区' }
+    await workspaceRoot(scopeKey)
+    const installedSkills = await listInstalledSkillsForHome(homeDir)
+    const projectMemoryPath = await ensureProjectMemoryFile(homeDir, seat.name, scopeMeta)
+    const memory = await readProjectMemoryForHome(homeDir, scopeMeta)
+    const context = { scopeMeta, projectMemoryPath, projectMemoryContent: memory.hasContent ? memory.content : null }
 
     let fullPrompt: string
     if (seat.locked || seat.roleId === 'hr') {
       const { rosterPath, actionsDir } = await writeHrRosterSnapshot({
-        hrHomeDir: homeDir,
+        hrHomeDir: hrProjectHome(homeDir, scopeKey),
         state,
         catalog: cachedCatalog,
         employeesRoot
@@ -1236,6 +1602,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         targetInstalledSkills = await listInstalledSkillsForHome(targetHomeDir)
       }
       fullPrompt = buildHrGeneralPrompt({
+        ...context,
         instruction: prompt,
         state,
         catalog: cachedCatalog,
@@ -1248,12 +1615,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         attachments: opts?.attachments,
         workspaceRoot: resolvedTarget?.workspacePath ?? null
       })
+      const instruction = handoffInstruction(opts?.autoHandoff, nextSeat)
+      if (instruction) fullPrompt += `\n\n${instruction}`
     } else {
       fullPrompt = buildDispatchPrompt({
+        ...context,
         seat,
         departmentName: dept?.name ?? '未分配部门',
         homeDir,
         nextSeat,
+        autoHandoffOverride: opts?.autoHandoff,
         taskTitle,
         prompt,
         upstreamSummary: opts?.upstreamSummary,
@@ -1268,60 +1639,49 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       preserveExistingSoul: seat.bindingKind === 'orca-bot'
     })
 
-    if (seat.bindingKind === 'orca-bot' && seat.botName) {
-      const botMeta = cachedBots.find((b) => b.id === seat.botId || b.name === seat.botName)
-      const botRes = await dispatchToOfficialBot({
-        botName: seat.botName,
-        subject: taskTitle,
-        body: fullPrompt,
-        newChat: opts?.newSession === true,
-        worktreeId: seat.workspaceId ?? botMeta?.workspaceId ?? null,
-        agent: seat.agent || botMeta?.agent || 'antigravity'
+    async function recordDelivery(raw: string | null | undefined, detail: string): Promise<DispatchOutcome> {
+      const sessionId = toOrcaSessionHandle(raw)
+      if (!sessionId || !canUseSessionForScope(sessionId, scopeKey, seat.id) ||
+          (opts?.newSession && normalizeSessionUuid(existing) === normalizeSessionUuid(sessionId))) {
+        return { delivered: false, detail: '未获得可独占的项目会话，已拒绝绑定' }
+      }
+      const now = Date.now()
+      const uuid = normalizeSessionUuid(sessionId)!
+      sessionOwnerIndex.set(uuid, { scopeKey, seatId: seat.id })
+      const rt = scope.seatRuntime[seat.id] ?? runtimeOf(seat)
+      scope.seatRuntime[seat.id] = { ...rt, sessionId, hasUnreadReply: false,
+        sessionCreatedAt: existing === sessionId ? rt.sessionCreatedAt ?? now : now,
+        lastDispatchedAt: now, pendingAutoHandoffOverride: opts?.autoHandoff ?? null,
+        activeHandoffFromSeatId: opts?.handoffFromSeatId ?? null }
+      if (seat.locked || seat.roleId === 'hr') company.lastHrDispatchScopeKey = scopeKey
+      scope.updatedAt = company.updatedAt = now
+      previousSessionState.set(uuid, 'working')
+      const key = runtimeKey(scopeKey, seat.id)
+      optimisticWorkingUntil.set(key, now + 20000)
+      activeTaskNoteBySeat.set(key, taskTitle)
+      await persist()
+      ensureWorkingPoll(90000)
+      return { delivered: true, sessionId, detail }
+    }
+
+    if (seat.bindingKind === 'orca-bot') {
+      const result = await (sessions.dispatchToOfficialBotScoped ?? dispatchToOfficialBotScoped)({
+        botName: seat.botName!, botFolderWorkspaceId: folder!, existingSessionId: existing,
+        subject: taskTitle, body: fullPrompt, newChat: opts?.newSession === true,
+        agent: seat.agent, model: seat.model, effort: seat.effort,
+        launchFn: sessions.launchStudioChatViaCli, sendFn: sessions.sendToExistingSession
       })
-      if (botRes.delivered) {
-        const cur = await loadState()
-        const nextSessionId = botRes.sessionId ?? seat.activeSessionId ?? null
-        const updatedSeats = cur.seats.map((s) =>
-          s.id === seat.id
-            ? { ...s, activeSessionId: nextSessionId, hasUnreadReply: false }
-            : s
-        )
-        await saveState({ ...cur, seats: updatedSeats })
-        const sidUuid = normalizeSessionUuid(nextSessionId)
-        if (sidUuid) previousSessionState.set(sidUuid, 'working')
-        optimisticWorkingUntil.set(seat.id, Date.now() + 20000)
-        activeTaskNoteBySeat.set(seat.id, taskTitle)
-        ensureWorkingPoll(90000)
-      }
-      return botRes
+      return result.delivered ? recordDelivery(result.sessionId, result.detail) : result
     }
 
-    if (!opts?.newSession && seat.activeSessionId) {
-      const sendRes = await sendToExistingSession(seat.activeSessionId, fullPrompt)
-      if (sendRes.delivered) {
-        const sidUuid = normalizeSessionUuid(seat.activeSessionId)
-        if (sidUuid) previousSessionState.set(sidUuid, 'working')
-        optimisticWorkingUntil.set(seat.id, Date.now() + 18000)
-        activeTaskNoteBySeat.set(seat.id, taskTitle)
-        ensureWorkingPoll(90000)
-        return {
-          delivered: true,
-          sessionId: toOrcaSessionHandle(seat.activeSessionId) ?? seat.activeSessionId,
-          detail: `已留在房间内发给 ${seat.name}，正在后台处理…`
-        }
-      }
+    if (!opts?.newSession && existing) {
+      const sendRes = await sessions.sendToExistingSession(existing, fullPrompt)
+      if (sendRes.delivered) return recordDelivery(existing, `已将任务发给 ${seat.name} 的项目专属会话`)
     }
-
     const target = resolvedTarget
-    if (!target) {
-      return {
-        delivered: false,
-        detail: '当前未找到可用的本地项目工作区'
-      }
-    }
 
     const picked = resolveModelSelection(cachedCatalog, seat.agent, seat.model, seat.effort)
-    const cliLaunch = await launchStudioChatViaCli({
+    const cliLaunch = await sessions.launchStudioChatViaCli({
       worktreeSelector: target.selector,
       agent: picked.agent,
       model: picked.model,
@@ -1331,33 +1691,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
 
     if (cliLaunch.delivered) {
-      const cur = await loadState()
-      const nextSessionId =
-        toOrcaSessionHandle(cliLaunch.sessionId) ?? cliLaunch.sessionId ?? seat.activeSessionId ?? null
-      const updatedSeats = cur.seats.map((s) =>
-        s.id === seat.id
-          ? {
-              ...s,
-              agent: picked.agent,
-              model: picked.model,
-              effort: picked.effort,
-              activeSessionId: nextSessionId,
-              workspaceId: target.workspaceId ?? s.workspaceId,
-              hasUnreadReply: false
-            }
-          : s
-      )
-      await saveState({ ...cur, seats: updatedSeats })
-      const sidUuid = normalizeSessionUuid(nextSessionId)
-      if (sidUuid) previousSessionState.set(sidUuid, 'working')
-      optimisticWorkingUntil.set(seat.id, Date.now() + 18000)
-      activeTaskNoteBySeat.set(seat.id, taskTitle)
-      ensureWorkingPoll(90000)
-      return {
-        delivered: true,
-        sessionId: nextSessionId,
-        detail: `已派发给 ${seat.name}（${target.workspaceName}），正在后台工作中…`
-      }
+      return recordDelivery(cliLaunch.sessionId, `已派发给 ${seat.name}（${target.workspaceName}），正在后台工作中…`)
     }
 
     return {
@@ -1366,60 +1700,111 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  const handle = (name: string, fn: (input: any) => Promise<any>) => {
-    orca.panels.handle(name as any, async (input: any) => JSON.parse(JSON.stringify(await fn(input))))
+  async function bindScope(input: ScopeInput) {
+    const meta = await resolveScopeMeta(input)
+    const current = company.scopes[meta.scopeKey]
+    if (!current || JSON.stringify(current.meta) !== JSON.stringify(meta)) {
+      if (current) current.meta = meta
+      else company.scopes[meta.scopeKey] = emptyScope(meta)
+      await persist()
+    }
+    return meta
   }
 
-  orca.commands.register('open-hall', async () => {
-    const res = await openHallInMainEditor()
-    return res.message
-  })
+  // Dispatch calls on different projects run concurrently, with writes ordered per project.
+  const scopedRequests = new Set([
+    'dispatchTask', 'meetingSend', 'meetingForward', 'meetingMarkRead', 'meetingSyncReports',
+    'markReplyRead', 'handoffOutput', 'readEmployeeOutput', 'openEmployeeChat', 'createRun',
+    'advanceStep', 'searchWorkspaceFiles', 'saveAttachment', 'readEmployeeMemory',
+    'resetScopeSessions'
+  ])
+  const handle = (name: string, fn: (input: any, scopeKey: string) => Promise<any>) => {
+    orca.panels.handle(name as any, async (raw: any) => {
+      const input = raw ?? {}
+      if (name === 'studio.openHall') return clean(await fn(input, ''))
+      const meta = await bindScope(input)
+      const key = meta.scopeKey
+      return schedule(scopedRequests.has(name.slice(7)) ? key : null, async () => {
+        if (input.attachments?.length) {
+          const root = await workspaceRoot(key)
+          const dir = await assertLocalPath(root, '.orca', 'studio-attachments')
+          for (const att of input.attachments as ComposerAttachment[]) {
+            if (path.resolve(path.dirname(att.absPath)) !== path.resolve(dir)) throw new Error('拒绝引用其他项目的附件')
+            await assertLocalPath(dir, path.basename(att.absPath))
+          }
+        }
+        return clean(await fn(input, key))
+      })
+    })
+  }
 
+  await refreshCliData(true)
+  await loadState()
+  if (Object.values(company.scopes).some((s) => Object.values(s.seatRuntime).some((rt) => rt.sessionId))) {
+    ensureWorkingPoll(30000)
+  }
+
+  orca.commands.register('open-hall', async () => (await openHallInMainEditor()).message)
   orca.commands.register('refresh-state', async () => {
-    await broadcastUpdate(true)
+    const meta = await bindScope({})
+    await schedule(null, () => broadcastUpdate(true, meta.scopeKey))
     return '已刷新工作室状态'
   })
+  orca.events.on('agent.status.changed', () => ensureWorkingPoll(10000))
+  const refreshWorkspace = () => {
+    void bindScope({ followFocusedWorkspace: true }).then(({ scopeKey }) =>
+      schedule(scopeKey, () => broadcastUpdate(false, scopeKey, true))).catch((err) => orca.log(String(err)))
+  }
+  orca.events.on('workspace.changed', refreshWorkspace)
+  orca.events.on('workspace.created', refreshWorkspace)
 
-  orca.events.on('agent.status.changed', (ev: PluginEvents['agent.status.changed']) => {
-    const key = ev.workspaceListId || ev.workspaceId
-    if (key) {
-      liveStatusByWorkspace.set(key, {
-        state: ev.state,
-        title: ev.title,
-        at: ev.receivedAt
-      })
+  handle('studio.resolveScope', async (_, scopeKey) => company.scopes[scopeKey].meta)
+  async function refreshSnapshot(scopeKey: string, refreshCli: boolean) {
+    if (refreshCli) await refreshCliData(true)
+    else if (Date.now() - lastCliFetchAt > 15000) {
+      void refreshCliData(true)
+        .then(() => schedule(scopeKey, () => broadcastUpdate(false, scopeKey)))
+        .catch((err) => orca.log(String(err)))
     }
-    if (ev.state === 'working') ensureWorkingPoll(30000)
-    void broadcastUpdate(false, true)
+    const revision = company.companyRevision
+    const changed = await syncCompany(scopeKey)
+    const snap = await buildSnapshot(false, scopeKey, true)
+    if (revision !== company.companyRevision) orca.panels.post('studio.updated', snap)
+    for (const key of changed) if (key !== scopeKey) await broadcastUpdate(false, key)
+    return snap
+  }
+
+  handle('studio.snapshot', async (input, scopeKey) => {
+    const recent = recentSnapshots.get(scopeKey)
+    const scope = company.scopes[scopeKey]
+    if (input.scopeHint && !input.refreshCli && recent && recent.companyRevision === company.companyRevision &&
+        recent.state.updatedAt === scope.updatedAt && recent.activeScope.workspaceName === scope.meta.workspaceName &&
+        recent.activeScope.workspaceId === scope.meta.workspaceId) {
+      void schedule(null, async () => {
+        const next = await refreshSnapshot(scopeKey, false)
+        if (JSON.stringify(recent) !== JSON.stringify(next)) orca.panels.post('studio.updated', next)
+      }).catch((err) => orca.log(String(err)))
+      return recent
+    }
+    return refreshSnapshot(scopeKey, Boolean(input.refreshCli))
   })
+  handle('studio.openHall', openHallInMainEditor)
 
-  orca.events.on('workspace.changed', () => {
-    void broadcastUpdate(false, true)
-  })
-
-  orca.events.on('workspace.created', () => {
-    void broadcastUpdate(false, true)
-  })
-
-  handle('studio.snapshot', async (input) => buildSnapshot(Boolean(input?.refreshCli)))
-  handle('studio.openHall', async () => openHallInMainEditor())
-
-  handle('studio.saveCompanyName', async ({ companyName }) => {
-    const cur = await loadState()
-    await saveState({ ...cur, companyName: companyName.trim() || cur.companyName })
-    return broadcastUpdate(false)
+  handle('studio.saveCompanyName', async ({ companyName }, scopeKey) => {
+    const cur = projectState(scopeKey)
+    await saveState(scopeKey, { ...cur, companyName: companyName.trim() || cur.companyName })
+    return broadcastUpdate(false, scopeKey)
   })
 
   handle('studio.setActiveProject', async ({ projectId }) => {
-    const cur = await loadState()
-    await saveState({ ...cur, activeProjectId: projectId || null })
-    return broadcastUpdate(false)
+    const meta = await bindScope({ scopeHint: projectId ? { projectId } : null })
+    return buildSnapshot(false, meta.scopeKey)
   })
 
-  handle('studio.updateDepartment', async ({ departmentId, name, capacity, accent, rugTint }) => {
-    const cur = await loadState()
+  handle('studio.updateDepartment', async ({ departmentId, name, capacity, accent, rugTint }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const targetDept = cur.departments.find((d) => d.id === departmentId)
-    if (!targetDept || targetDept.locked) return buildSnapshot(false)
+    if (!targetDept || targetDept.locked) return buildSnapshot(false, scopeKey)
     const occupants = cur.seats
       .filter((s) => s.departmentId === departmentId)
       .sort((a, b) => a.seatIndex - b.seatIndex)
@@ -1447,23 +1832,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const seats = cur.seats.map((s) =>
       compactedIndexById.has(s.id) ? { ...s, seatIndex: compactedIndexById.get(s.id)! } : s
     )
-    await saveState({ ...cur, departments, seats })
-    return broadcastUpdate(false)
+    await saveState(scopeKey, { ...cur, departments, seats })
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.removeDeskSlot', async ({ departmentId, slotIndex, deleteIfLast }) => {
-    const cur = await loadState()
+  handle('studio.removeDeskSlot', async ({ departmentId, slotIndex, deleteIfLast }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const d = cur.departments.find((x) => x.id === departmentId)
-    if (!d || d.locked) return buildSnapshot(false)
+    if (!d || d.locked) return buildSnapshot(false, scopeKey)
     const cap = clampCapacity(d.capacity)
     const occupants = cur.seats.filter((s) => s.departmentId === departmentId)
-    if (occupants.some((s) => s.seatIndex === slotIndex)) return buildSnapshot(false)
+    if (occupants.some((s) => s.seatIndex === slotIndex)) return buildSnapshot(false, scopeKey)
     if (cap <= 1) {
       if (deleteIfLast) {
         const remaining = cur.departments
           .filter((x) => x.id !== departmentId)
           .map((dept, order) => ({ ...dept, order }))
-        await saveState({ ...cur, departments: remaining })
+        await saveState(scopeKey, { ...cur, departments: remaining })
       }
     } else if (slotIndex >= 0 && slotIndex < cap) {
       const seats = cur.seats.map((s) =>
@@ -1471,7 +1856,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ? { ...s, seatIndex: s.seatIndex - 1 }
           : s
       )
-      await saveState({
+      await saveState(scopeKey, {
         ...cur,
         departments: cur.departments.map((x) =>
           x.id === departmentId ? { ...x, capacity: cap - 1 } : x
@@ -1479,13 +1864,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         seats
       })
     }
-    return broadcastUpdate(false)
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.deleteDepartment', async ({ departmentId, mode = 'evacuate' }) => {
-    const cur = await loadState()
+  handle('studio.deleteDepartment', async ({ departmentId, mode = 'evacuate' }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const target = cur.departments.find((d) => d.id === departmentId)
-    if (!target || target.locked) return buildSnapshot(false)
+    if (!target || target.locked) return buildSnapshot(false, scopeKey)
     const remaining = cur.departments
       .filter((d) => d.id !== departmentId)
       .map((d, order) => ({ ...d, order }))
@@ -1515,15 +1900,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           )
         : keptSeats
 
-    await saveState({ ...cur, departments: remaining, seats: cleanedSeats })
-    return broadcastUpdate(false)
+    await saveState(scopeKey, { ...cur, departments: remaining, seats: cleanedSeats })
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.moveSeat', async ({ seatId, targetDepartmentId, targetSlotIndex }) => {
-    const cur = await loadState()
+  handle('studio.moveSeat', async ({ seatId, targetDepartmentId, targetSlotIndex }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const seat = cur.seats.find((s) => s.id === seatId)
     const dept = cur.departments.find((d) => d.id === targetDepartmentId)
-    if (!seat || !dept || seat.locked || dept.locked) return buildSnapshot(false)
+    if (!seat || !dept || seat.locked || dept.locked) return buildSnapshot(false, scopeKey)
     const cap = clampCapacity(dept.capacity)
     let desired: number | undefined
     if (targetSlotIndex !== undefined) {
@@ -1540,9 +1925,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       }
     }
-    if (desired === undefined || desired < 0 || desired >= cap) return buildSnapshot(false)
+    if (desired === undefined || desired < 0 || desired >= cap) return buildSnapshot(false, scopeKey)
     if (seat.departmentId === targetDepartmentId && seat.seatIndex === desired) {
-      return buildSnapshot(false)
+      return buildSnapshot(false, scopeKey)
     }
     const occupant = cur.seats.find(
       (s) => s.id !== seatId && s.departmentId === targetDepartmentId && s.seatIndex === desired
@@ -1557,12 +1942,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           : s
       )
     }
-    await saveState({ ...cur, seats })
-    return broadcastUpdate(false)
+    await saveState(scopeKey, { ...cur, seats })
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.addDepartment', async ({ name, accent, rugTint }) => {
-    const cur = await loadState()
+  handle('studio.addDepartment', async ({ name, accent, rugTint }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const nextDept: Department = {
       id: 'dept_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
       name: name.trim() || '新隔间',
@@ -1571,92 +1956,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       order: cur.departments.length,
       capacity: 2
     }
-    await saveState({ ...cur, departments: [...cur.departments, nextDept] })
-    return broadcastUpdate(false)
+    await saveState(scopeKey, { ...cur, departments: [...cur.departments, nextDept] })
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.initStarterCompany', async (input) => {
+  handle('studio.assignBot', async ({ botId, departmentId, roleId }, scopeKey) => {
     await refreshCliData(true)
-    const cur = await loadState()
-    const { employeesRoot } = await readSettings()
-    const departments =
-      cur.departments.length > 0
-        ? cur.departments
-        : DEFAULT_DEPARTMENTS.map((d) => ({ ...d, capacity: 2 }))
-    const nextSeats = [...cur.seats]
-    const seatByRole = new Map<string, EmployeeSeat>()
-    let createdCount = 0
-    const useSmart = input.smartRoleModels !== false
-
-    for (const tpl of ROLE_TEMPLATES.filter((t) => t.starterCore)) {
-      const existing = nextSeats.find((s) => s.roleId === tpl.roleId)
-      if (existing) {
-        seatByRole.set(tpl.roleId, existing)
-        continue
-      }
-      const slot = findFirstOpenSlot(departments, nextSeats, tpl.defaultDepartmentId)
-      if (!slot) continue
-
-      const chosen = useSmart
-        ? pickSmartRoleModel(cachedCatalog, tpl.roleId, input.agent, input.model, input.effort)
-        : resolveModelSelection(cachedCatalog, input.agent, input.model, input.effort)
-
-      const seatId = 'emp_' + tpl.roleId + '_' + Date.now().toString(36) + '_' + createdCount
-      const seat: EmployeeSeat = {
-        id: seatId,
-        bindingKind: 'studio-agent',
-        name: tpl.defaultName,
-        title: tpl.title,
-        roleId: tpl.roleId,
-        departmentId: slot.departmentId,
-        seatIndex: slot.seatIndex,
-        agent: chosen.agent,
-        model: chosen.model,
-        effort: chosen.effort,
-        projectId: tpl.roleId === 'hr' ? null : (input.projectId ?? null),
-        handoffPolicy: tpl.defaultHandoffPolicy,
-        nextSeatId: null,
-        soulPurpose: tpl.soulPurpose,
-        look: { ...tpl.look },
-        rules: []
-      }
-      const homeDir = resolveSeatHomeDir(seat, employeesRoot)
-      seat.workspacePath = homeDir
-      await ensureEmployeeHomeFiles(homeDir, seat)
-      await installSkillsToHome(
-        homeDir,
-        tpl.recommendedSkills.map((slug) => ({ slug, source: 'company-library' as const }))
-      )
-      nextSeats.push(seat)
-      seatByRole.set(tpl.roleId, seat)
-      createdCount += 1
-    }
-
-    for (const seat of nextSeats) {
-      if (seat.nextSeatId) continue
-      const tpl = findRoleTemplate(seat.roleId)
-      if (tpl?.defaultNextRoleId) {
-        const downstream = seatByRole.get(tpl.defaultNextRoleId)
-        if (downstream && downstream.id !== seat.id) seat.nextSeatId = downstream.id
-      }
-    }
-
-    await saveState({ ...cur, departments, seats: nextSeats })
-    const snapshot = await broadcastUpdate(false)
-    return {
-      snapshot,
-      message: createdCount > 0 ? `已组建 ${createdCount} 人公司团队` : '公司团队已就位'
-    }
-  })
-
-  handle('studio.assignBot', async ({ botId, departmentId, roleId }) => {
-    await refreshCliData(true)
-    const cur = await loadState()
+    const cur = projectState(scopeKey)
     const bot = cachedBots.find((b) => b.id === botId)
-    if (!bot) return buildSnapshot(false)
-    if (cur.seats.some((s) => s.botId === bot.id)) return buildSnapshot(false)
+    if (!bot) return buildSnapshot(false, scopeKey)
+    if (cur.seats.some((s) => s.botId === bot.id)) return buildSnapshot(false, scopeKey)
     const slot = findFirstOpenSlot(cur.departments, cur.seats, departmentId)
-    if (!slot) return buildSnapshot(false)
+    if (!slot) return buildSnapshot(false, scopeKey)
 
     const tpl = roleId ? findRoleTemplate(roleId) : undefined
     const look = tpl?.look ?? LOOK_PRESETS[cur.seats.length % LOOK_PRESETS.length]
@@ -1666,7 +1977,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       bindingKind: 'orca-bot',
       botId: bot.id,
       botName: bot.name,
-      workspacePath: bot.homePath ?? undefined,
+      botHomePath: bot.homePath ?? null,
+      botFolderWorkspaceId: bot.workspaceId ?? null,
       name: bot.name,
       title: tpl?.title ?? '正式版 Orca Bot',
       roleId: tpl?.roleId ?? 'custom',
@@ -1682,13 +1994,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       look: { ...look },
       rules: []
     }
-    await saveState({ ...cur, seats: [...cur.seats, seat] })
-    return broadcastUpdate(false)
+    await saveState(scopeKey, { ...cur, seats: [...cur.seats, seat] })
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.hireEmployee', async (input) => {
+  handle('studio.hireEmployee', async (input, scopeKey) => {
     await refreshCliData(false)
-    const cur = await loadState()
+    const cur = projectState(scopeKey)
     const { employeesRoot } = await readSettings()
     const slot = findFirstOpenSlot(cur.departments, cur.seats, input.departmentId)
     if (!slot) throw new Error('当前所有隔间工位已满，请先在「隔间」中添加工位')
@@ -1705,7 +2017,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       agent: picked.agent,
       model: picked.model,
       effort: picked.effort,
-      projectId: input.projectId ?? null,
+      projectId: null,
       handoffPolicy: input.handoffPolicy,
       nextSeatId: input.nextSeatId,
       soulPurpose: input.soulPurpose.trim() || `你是${input.title}`,
@@ -1716,32 +2028,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     seat.workspacePath = homeDir
     await ensureEmployeeHomeFiles(homeDir, seat)
     const { installed } = await installSkillsToHome(homeDir, input.skills || [])
-    await saveState({ ...cur, seats: [...cur.seats, seat] })
+    await saveState(scopeKey, { ...cur, seats: [...cur.seats, seat] })
     return {
-      snapshot: await broadcastUpdate(false),
+      snapshot: await broadcastUpdate(false, scopeKey),
       seatId,
       message: `已招聘 ${seat.name} 入座（${installed.length} 项技能）`
     }
   })
 
-  handle('studio.updateSeat', async ({ seatId, patch }) => {
-    const cur = await loadState()
-    const nextSeats = cur.seats.map((s) => (s.id === seatId ? { ...s, ...patch } : s))
+  handle('studio.updateSeat', async ({ seatId, patch }, scopeKey) => {
+    const cur = projectState(scopeKey)
+    const allowed = ['name', 'title', 'departmentId', 'seatIndex', 'handoffPolicy', 'nextSeatId', 'soulPurpose', 'look']
+    const changes = Object.fromEntries(Object.entries(patch).filter(([k]) => allowed.includes(k)))
+    const nextSeats = cur.seats.map((s) => (s.id === seatId ? { ...s, ...changes } : s))
     const updated = nextSeats.find((s) => s.id === seatId)
     if (updated && (patch.title !== undefined || patch.soulPurpose !== undefined || patch.name !== undefined)) {
       const { employeesRoot } = await readSettings()
       await ensureEmployeeHomeFiles(resolveSeatHomeDir(updated, employeesRoot), updated)
     }
-    await saveState({ ...cur, seats: nextSeats })
-    return broadcastUpdate(false)
+    await saveState(scopeKey, { ...cur, seats: nextSeats })
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.moveDepartment', async ({ seatId, targetDepartmentId }) => {
-    const cur = await loadState()
+  handle('studio.moveDepartment', async ({ seatId, targetDepartmentId }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const movingSeat = cur.seats.find((s) => s.id === seatId)
     const dept = cur.departments.find((d) => d.id === targetDepartmentId)
     if (!movingSeat || !dept || movingSeat.locked || dept.locked) {
-      return { snapshot: await buildSnapshot(false), moved: false, message: '固定人事岗位不可移动' }
+      return { snapshot: await buildSnapshot(false, scopeKey), moved: false, message: '固定人事岗位不可移动' }
     }
     const cap = clampCapacity(dept?.capacity)
     let freeIdx: number | undefined
@@ -1756,33 +2070,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     if (freeIdx === undefined) {
-      const snapshot = await buildSnapshot(false)
+      const snapshot = await buildSnapshot(false, scopeKey)
       return { snapshot, moved: false, message: '该隔间工位已满' }
     }
     const nextSeats = cur.seats.map((s) =>
       s.id === seatId ? { ...s, departmentId: targetDepartmentId, seatIndex: freeIdx! } : s
     )
-    await saveState({ ...cur, seats: nextSeats })
-    const snapshot = await broadcastUpdate(false)
+    await saveState(scopeKey, { ...cur, seats: nextSeats })
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return { snapshot, moved: true, message: '已调整所属隔间' }
   })
 
-  handle('studio.removeSeat', async ({ seatId }) => {
-    const cur = await loadState()
+  handle('studio.removeSeat', async ({ seatId }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const target = cur.seats.find((s) => s.id === seatId)
-    if (!target || target.locked) return buildSnapshot(false)
+    if (!target || target.locked) return buildSnapshot(false, scopeKey)
     const nextSeats = cur.seats
       .filter((s) => s.id !== seatId)
       .map((s) => (s.nextSeatId === seatId ? { ...s, nextSeatId: null } : s))
-    await saveState({ ...cur, seats: nextSeats })
-    return broadcastUpdate(false)
+    await saveState(scopeKey, { ...cur, seats: nextSeats })
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.setEmployeeModel', async ({ seatId, agent, model, effort }) => {
+  handle('studio.setEmployeeModel', async ({ seatId, agent, model, effort }, scopeKey) => {
     await refreshCliData(false)
-    const cur = await loadState()
+    const cur = projectState(scopeKey)
     const seat = cur.seats.find((s) => s.id === seatId)
-    if (!seat) return { snapshot: await buildSnapshot(false), message: '未找到该员工' }
+    if (!seat) return { snapshot: await buildSnapshot(false, scopeKey), message: '未找到该员工' }
     const picked = resolveModelSelection(cachedCatalog, agent, model, effort)
     let botSyncMsg = ''
     if (seat.bindingKind === 'orca-bot' && seat.botName) {
@@ -1794,69 +2108,66 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       })
       botSyncMsg = botRes.ok ? '（已同步到官方 Bot）' : `（${botRes.detail}）`
     }
+    const modelChanged =
+      seat.agent !== picked.agent || seat.model !== picked.model || seat.effort !== picked.effort
+    if (modelChanged) {
+      clearScopedSession(scopeKey, seatId)
+    }
     const nextSeats = cur.seats.map((s) =>
       s.id === seatId ? { ...s, ...picked, activeSessionId: null } : s
     )
-    await saveState({ ...cur, seats: nextSeats })
-    const snapshot = await broadcastUpdate(false)
+    await saveState(scopeKey, { ...cur, seats: nextSeats })
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return { snapshot, message: `模型已保存${botSyncMsg}` }
   })
 
-  handle('studio.applySmartModels', async () => {
-    await refreshCliData(true)
-    const cur = await loadState()
-    if (!cachedCatalog.some((a) => a.models.length > 0)) {
-      return { snapshot: await buildSnapshot(false), message: '暂未读取到本机模型目录' }
-    }
-    const nextSeats = cur.seats.map((s) => {
-      const picked = pickSmartRoleModel(cachedCatalog, s.roleId, s.agent, s.model, s.effort)
-      return {
-        ...s,
-        agent: picked.agent,
-        model: picked.model,
-        effort: picked.effort,
-        activeSessionId: null
-      }
-    })
-    await saveState({ ...cur, seats: nextSeats })
-    const snapshot = await broadcastUpdate(false)
-    return { snapshot, message: '已按岗位推荐配好模型' }
-  })
-
-  handle('studio.delegateRuleToHr', async ({ targetSeatId, instruction, title }) => {
-    const cur = await loadState()
-    const seat = cur.seats.find((s) => s.id === targetSeatId)
-    if (!seat) throw new Error('未找到目标员工')
+  async function installQuickRuleForSeat(
+    scopeKey: string,
+    cur: CompanyState,
+    seat: EmployeeSeat,
+    instruction: string,
+    title?: string,
+    requestedScope?: 'project' | 'global'
+  ): Promise<{ snapshot: StudioSnapshot; rule: EmployeeRule; message: string }> {
     const content = instruction.trim()
     if (!content) throw new Error('请输入要安装的规则内容')
     const cleanTitle = (title?.trim() || content.replace(/\s+/g, ' ').slice(0, 16)).trim()
+    const ruleScope: 'project' | 'global' = requestedScope === 'project' ? 'project' : 'global'
     const rule: EmployeeRule = {
-      id: `rule_${Date.now().toString(36)}`,
+      id: `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       slug: employeeRuleSlug(cleanTitle || content.slice(0, 24)) || `rule-${Date.now()}`,
       title: cleanTitle,
       content,
       enabled: true,
       installedBy: '安人事',
-      createdAt: Date.now()
+      createdAt: Date.now(),
+      ruleScope
     }
     const rules = [...(seat.rules ?? []), rule]
     const nextSeats = cur.seats.map((s) => (s.id === seat.id ? { ...s, rules } : s))
     const { employeesRoot } = await readSettings()
     const homeDir = resolveSeatHomeDir(seat, employeesRoot)
-    await ensureEmployeeHomeFiles(homeDir, { ...seat, rules })
-    await writeEmployeeRuleFile(homeDir, rule)
-    await saveState({ ...cur, seats: nextSeats })
-    const snapshot = await broadcastUpdate(false)
-    return { snapshot, rule, message: `安人事已为 ${seat.name} 安装规则「${rule.title}」` }
-  })
+    const meta = company.scopes[scopeKey].meta
+    if (ruleScope === 'project') {
+      await writeProjectRuleFile(homeDir, meta, rule)
+    } else {
+      const globalRules = rules.filter((r) => r.ruleScope !== 'project')
+      await ensureEmployeeHomeFiles(homeDir, { ...seat, rules: globalRules })
+      await writeEmployeeRuleFile(homeDir, rule)
+    }
+    await saveState(scopeKey, { ...cur, seats: nextSeats })
+    const snapshot = await broadcastUpdate(false, scopeKey)
+    const scopeLabel = ruleScope === 'project' ? `本项目(${meta.workspaceName})` : '全公司通用'
+    return { snapshot, rule, message: `安人事已为 ${seat.name} 安装${scopeLabel}规则「${rule.title}」` }
+  }
 
   handle('studio.searchGithubSkills', async ({ query }) => {
     const res = await searchOnlineGitHubSkills(query || '')
     return res
   })
 
-  handle('studio.delegateToSteward', async ({ targetSeatId, instruction, mode = 'general', newSession, attachments }) => {
-    const cur = await loadState()
+  handle('studio.delegateToSteward', async ({ targetSeatId, instruction, mode = 'general', ruleScope, newSession, attachments }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const content = instruction.trim()
     if (!content) throw new Error('请输入要交给安人事执行的指令')
 
@@ -1869,42 +2180,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (mode === 'quick_rule') {
       const ruleTarget = targetSeat ?? cur.seats.find((s) => !s.locked && s.roleId !== 'hr')
       if (!ruleTarget) throw new Error('请先添加或让安人事招聘一位业务员工，再为其保存岗位规则')
-      const cleanTitle = content.replace(/\s+/g, ' ').slice(0, 16).trim()
-      const rule: EmployeeRule = {
-        id: `rule_${Date.now().toString(36)}`,
-        slug: employeeRuleSlug(cleanTitle || content.slice(0, 24)) || `rule-${Date.now()}`,
-        title: cleanTitle,
-        content,
-        enabled: true,
-        installedBy: '安人事',
-        createdAt: Date.now()
-      }
-      const rules = [...(ruleTarget.rules ?? []), rule]
-      const nextSeats = cur.seats.map((s) => (s.id === ruleTarget.id ? { ...s, rules } : s))
-      const { employeesRoot } = await readSettings()
-      const homeDir = resolveSeatHomeDir(ruleTarget, employeesRoot)
-      await ensureEmployeeHomeFiles(homeDir, { ...ruleTarget, rules })
-      await writeEmployeeRuleFile(homeDir, rule)
-      await saveState({ ...cur, seats: nextSeats })
-      const snapshot = await broadcastUpdate(false)
+      const res = await installQuickRuleForSeat(scopeKey, cur, ruleTarget, content, undefined, ruleScope)
       return {
-        snapshot,
-        outcome: { delivered: true, detail: `安人事已为 ${ruleTarget.name} 安装规则「${rule.title}」` },
+        snapshot: res.snapshot,
+        outcome: { delivered: true, detail: res.message },
         candidates: [],
-        message: `安人事已为 ${ruleTarget.name} 安装规则「${rule.title}」`
+        message: res.message
       }
     }
 
     // Open-ended HR Steward dispatch: works with 0 or N employees!
     const stewardSeat = cur.seats.find((s) => s.locked || s.roleId === 'hr')!
     const outcome = await dispatchSeat(
-      cur,
+      cur, scopeKey,
       stewardSeat,
       content,
       `安人事执行：${content.slice(0, 28)}`,
       { focusWindow: false, newSession, attachments, hrTargetSeat: targetSeat }
     )
-    const snapshot = await broadcastUpdate(true)
+    const snapshot = await broadcastUpdate(true, scopeKey)
     return {
       snapshot,
       outcome,
@@ -1915,69 +2209,368 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
-  handle('studio.toggleRule', async ({ seatId, ruleId, enabled }) => {
-    const cur = await loadState()
+  handle('studio.toggleRule', async ({ seatId, ruleId, enabled }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const seat = cur.seats.find((s) => s.id === seatId)
-    if (!seat) return buildSnapshot(false)
+    if (!seat) return buildSnapshot(false, scopeKey)
+    const targetRule = (seat.rules ?? []).find((r) => r.id === ruleId)
+    if (!targetRule) return buildSnapshot(false, scopeKey)
     const rules = (seat.rules ?? []).map((r) =>
       r.id === ruleId ? { ...r, enabled: Boolean(enabled) } : r
     )
     const nextSeat = { ...seat, rules }
     const { employeesRoot } = await readSettings()
-    await ensureEmployeeHomeFiles(resolveSeatHomeDir(seat, employeesRoot), nextSeat)
-    await saveState({ ...cur, seats: cur.seats.map((s) => (s.id === seatId ? nextSeat : s)) })
-    return broadcastUpdate(false)
+    const homeDir = resolveSeatHomeDir(seat, employeesRoot)
+    const updatedRule = rules.find((r) => r.id === ruleId)!
+    if (updatedRule.ruleScope === 'project') {
+      await writeProjectRuleFile(homeDir, company.scopes[scopeKey].meta, updatedRule)
+    } else {
+      const globalRules = rules.filter((r) => r.ruleScope !== 'project')
+      await ensureEmployeeHomeFiles(homeDir, { ...nextSeat, rules: globalRules })
+    }
+    await saveState(scopeKey, { ...cur, seats: cur.seats.map((s) => (s.id === seatId ? nextSeat : s)) })
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.removeRule', async ({ seatId, ruleId }) => {
-    const cur = await loadState()
+  handle('studio.removeRule', async ({ seatId, ruleId }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const seat = cur.seats.find((s) => s.id === seatId)
-    if (!seat) return buildSnapshot(false)
+    if (!seat) return buildSnapshot(false, scopeKey)
     const removed = (seat.rules ?? []).find((r) => r.id === ruleId)
+    if (!removed) return buildSnapshot(false, scopeKey)
     const rules = (seat.rules ?? []).filter((r) => r.id !== ruleId)
     const { employeesRoot } = await readSettings()
     const homeDir = resolveSeatHomeDir(seat, employeesRoot)
-    if (removed) await removeEmployeeRuleFile(homeDir, removed.slug)
     const nextSeat = { ...seat, rules }
-    await ensureEmployeeHomeFiles(homeDir, nextSeat)
-    await saveState({ ...cur, seats: cur.seats.map((s) => (s.id === seatId ? nextSeat : s)) })
-    return broadcastUpdate(false)
+    if (removed.ruleScope === 'project') {
+      await removeProjectRuleFile(homeDir, company.scopes[scopeKey].meta, removed.slug)
+    } else {
+      await removeEmployeeRuleFile(homeDir, removed.slug)
+      const globalRules = rules.filter((r) => r.ruleScope !== 'project')
+      await ensureEmployeeHomeFiles(homeDir, { ...nextSeat, rules: globalRules })
+    }
+    await saveState(scopeKey, { ...cur, seats: cur.seats.map((s) => (s.id === seatId ? nextSeat : s)) })
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.markReplyRead', async ({ seatId }) => {
-    const cur = await loadState()
-    await saveState({
+  handle('studio.moveRuleScope', async ({ seatId, ruleId, targetScope }, scopeKey) => {
+    const cur = projectState(scopeKey)
+    const seat = cur.seats.find((s) => s.id === seatId)
+    if (!seat) return buildSnapshot(false, scopeKey)
+    const target = (seat.rules ?? []).find((r) => r.id === ruleId)
+    if (!target) return buildSnapshot(false, scopeKey)
+    const nextScope: 'project' | 'global' = targetScope === 'project' ? 'project' : 'global'
+    if ((target.ruleScope ?? 'global') === nextScope) return buildSnapshot(false, scopeKey)
+
+    const movedRule: EmployeeRule = { ...target, ruleScope: nextScope }
+    const rules = (seat.rules ?? []).map((r) => (r.id === ruleId ? movedRule : r))
+    const nextSeat = { ...seat, rules }
+    const { employeesRoot } = await readSettings()
+    const homeDir = resolveSeatHomeDir(seat, employeesRoot)
+    const meta = company.scopes[scopeKey].meta
+    const globalRules = rules.filter((r) => r.ruleScope !== 'project')
+
+    if (nextScope === 'project') {
+      await removeEmployeeRuleFile(homeDir, target.slug)
+      await writeProjectRuleFile(homeDir, meta, movedRule)
+      await ensureEmployeeHomeFiles(homeDir, { ...nextSeat, rules: globalRules })
+    } else {
+      await removeProjectRuleFile(homeDir, meta, target.slug)
+      await writeEmployeeRuleFile(homeDir, movedRule)
+      await ensureEmployeeHomeFiles(homeDir, { ...nextSeat, rules: globalRules })
+    }
+
+    await saveState(scopeKey, { ...cur, seats: cur.seats.map((s) => (s.id === seatId ? nextSeat : s)) }, true)
+    return broadcastUpdate(false, scopeKey)
+  })
+
+  handle('studio.markReplyRead', async ({ seatId }, scopeKey) => {
+    const cur = projectState(scopeKey)
+    const nextFeed = (cur.meetingFeed ?? []).map((m) =>
+      m.seatId === seatId
+        ? { ...m, unread: false, decisionState: m.decisionState === 'pending' ? ('acknowledged' as const) : m.decisionState }
+        : m
+    )
+    await saveState(scopeKey, {
       ...cur,
-      seats: cur.seats.map((s) => (s.id === seatId ? { ...s, hasUnreadReply: false } : s))
+      seats: cur.seats.map((s) => (s.id === seatId ? { ...s, hasUnreadReply: false } : s)),
+      meetingFeed: nextFeed
     })
-    return broadcastUpdate(false)
+    return broadcastUpdate(false, scopeKey)
   })
 
-  handle('studio.dispatchTask', async ({ seatId, prompt, taskTitle, newSession, focusWindow, attachments }) => {
-    const cur = await loadState()
+  handle('studio.meetingSend', async (input, scopeKey) => {
+    const cur = projectState(scopeKey)
+    const rawPrompt = String(input?.prompt ?? '').trim()
+    const attachments = Array.isArray(input?.attachments) ? input.attachments : []
+    const prompt = rawPrompt || (attachments.length > 0 ? '请查看附带的图片并按要求推进处理' : '')
+    const seatByName = new Map(cur.seats.map((s) => [s.name.toLowerCase(), s]))
+    const explicitIds = Array.isArray(input?.targetSeatIds) ? input.targetSeatIds : []
+    const parsedIds: string[] = []
+    for (const match of prompt.matchAll(/@([^\s@，。！？,!?]+)/g)) {
+      const token = String(match[1] || '').trim()
+      if (token === '全员' || token.toLowerCase() === 'all') {
+        for (const seat of cur.seats) {
+          if (!seat.locked && seat.roleId !== 'hr') parsedIds.push(seat.id)
+        }
+        continue
+      }
+      const seat = seatByName.get(token.toLowerCase())
+      if (seat) parsedIds.push(seat.id)
+    }
+    const hasAll = Boolean(input?.broadcastAll) || /@全员|@all\b/i.test(prompt)
+    if (hasAll) {
+      for (const seat of cur.seats) {
+        if (!seat.locked && seat.roleId !== 'hr') parsedIds.push(seat.id)
+      }
+    }
+    const targetIds = [...new Set([...explicitIds, ...parsedIds])].filter((id) =>
+      cur.seats.some((s) => s.id === id)
+    )
+    if (targetIds.length === 0) {
+      return {
+        delivered: false,
+        detail: '请先点选上方 @员工 或输入 @ 指定执行人',
+        deliveredSeatIds: [],
+        failedSeatIds: [],
+        snapshot: await buildSnapshot(false, scopeKey)
+      }
+    }
+    const targets = targetIds
+      .map((id) => cur.seats.find((s) => s.id === id)!)
+      .filter(Boolean)
+    const quote = input?.quoteMessageId
+      ? (cur.meetingFeed ?? []).find((m) => m.id === input.quoteMessageId)
+      : undefined
+    let bossContent = prompt
+    if (quote) {
+      bossContent += `\n\n## 会议室引用上下文（来自 ${quote.authorName}）\n${quote.content}`
+    }
+    if (input.quoteMessageId && !quote) throw new Error('当前项目中找不到被引用的汇报')
+    const activeProjName = company.scopes[scopeKey].meta.workspaceName
+
+    const bossMsg: MeetingMessage = {
+      id: `meeting_boss_${Date.now().toString(36)}`,
+      kind: 'boss',
+      autoHandoff: input?.autoHandoff ?? null,
+      createdAt: Date.now(),
+      authorName: '老板',
+      targetSeatIds: targets.map((s) => s.id),
+      targetNames: targets.map((s) => s.name),
+      content: prompt,
+      quoteMessageId: quote?.id ?? null,
+      quoteAuthorName: quote?.authorName ?? null,
+      quotePreview: quote?.content?.slice(0, 240) ?? null,
+      attachments: attachments.map((a: ComposerAttachment) => ({ name: a.name, absPath: a.absPath })),
+      unread: false,
+      decisionState: 'replied',
+      projectName: activeProjName
+    }
+    let next = appendMeetingMessage(cur, bossMsg)
+    if (quote) {
+      const nextDecision = /打回|重做|返工/.test(prompt) ? ('rejected' as const) : ('replied' as const)
+      const nextFeed = (next.meetingFeed ?? []).map((m) =>
+        m.id === quote.id ? { ...m, unread: false, decisionState: nextDecision } : m
+      )
+      next = {
+        ...next,
+        meetingFeed: nextFeed,
+        seats: next.seats.map((s) =>
+          s.id === quote.seatId
+            ? { ...s, hasUnreadReply: nextFeed.some((m) => m.seatId === s.id && m.unread) }
+            : s
+        )
+      }
+    }
+    await saveState(scopeKey, next)
+    const deliveredSeatIds: string[] = []
+    const failedSeatIds: string[] = []
+    for (const seat of targets) {
+      const latestState = projectState(scopeKey)
+      const freshSeat = latestState.seats.find((s) => s.id === seat.id) ?? seat
+      const collaboration =
+        targets.length > 1
+          ? `\n\n本次会议同批协作成员：${targets.map((s) => s.name).join('、')}`
+          : ''
+      const outcome = await dispatchSeat(
+        latestState, scopeKey,
+        freshSeat,
+        `${bossContent}${collaboration}`,
+        `会议室指令：${prompt.slice(0, 36)}`,
+        {
+          newSession: input?.newSession === true,
+          autoHandoff: input?.autoHandoff ?? null,
+          attachments
+        }
+      )
+      if (outcome.delivered) deliveredSeatIds.push(seat.id)
+      else failedSeatIds.push(seat.id)
+    }
+    const snapshot = await broadcastUpdate(true, scopeKey)
+    const names = targets
+      .filter((t) => deliveredSeatIds.includes(t.id))
+      .map((t) => t.name)
+      .join('、')
+    return {
+      delivered: deliveredSeatIds.length > 0,
+      detail:
+        deliveredSeatIds.length > 0
+          ? `已派发给 ${names}${failedSeatIds.length > 0 ? `（另有 ${failedSeatIds.length} 位派发失败）` : ''}，回复将自动汇入会议室`
+          : '派发失败，请检查所选员工的会话或项目工作区状态',
+      deliveredSeatIds,
+      failedSeatIds,
+      snapshot
+    }
+  })
+
+  handle('studio.meetingForward', async ({ messageId, fromSeatId, toSeatId, note, summary }, scopeKey) => {
+    const cur = projectState(scopeKey)
+    const from = cur.seats.find((s) => s.id === fromSeatId)
+    const to = cur.seats.find((s) => s.id === toSeatId)
+    const source = messageId ? (cur.meetingFeed ?? []).find((m) => m.id === messageId) : undefined
+    if (!from || !to || (messageId && !source)) {
+      return {
+        outcome: { delivered: false, detail: '未找到交接员工' },
+        snapshot: await buildSnapshot(false, scopeKey)
+      }
+    }
+    const content = source?.content || summary || from.lastReplyText || '请承接当前会议任务继续推进'
+    const outcome = await dispatchSeat(
+      cur, scopeKey,
+      to,
+      `请承接「${from.name}」的会议汇报继续推进：\n${content}${note ? `\n\n老板补充要求：${note}` : ''}`,
+      `会议转交：${from.name} → ${to.name}`,
+      { upstreamSummary: content, handoffFromSeatId: from.id }
+    )
+    const latest = projectState(scopeKey)
+    let next = latest
+    if (source) {
+      const updatedFeed = (latest.meetingFeed ?? []).map((m) =>
+        m.id === source.id ? { ...m, unread: false, decisionState: 'forwarded' as const } : m
+      )
+      next = {
+        ...latest,
+        meetingFeed: updatedFeed,
+        seats: latest.seats.map((s) =>
+          s.id === from.id
+            ? { ...s, hasUnreadReply: updatedFeed.some((m) => m.seatId === s.id && m.unread) }
+            : s
+        )
+      }
+    }
+    next = appendMeetingMessage(next, {
+      id: `meeting_forward_${Date.now().toString(36)}`,
+      kind: 'handoff',
+      createdAt: Date.now(),
+      authorName: '老板指挥台',
+      seatId: from.id,
+      targetSeatIds: [to.id],
+      targetNames: [to.name],
+      content: `老板决策：已将「${from.name}」的汇报转交给「${to.name}」${note ? `（附言：${note}）` : ''}`,
+      unread: false,
+      decisionState: 'forwarded'
+    })
+    await saveState(scopeKey, next)
+    const snapshot = await broadcastUpdate(true, scopeKey)
+    return { outcome, snapshot }
+  })
+
+  handle('studio.meetingMarkRead', async ({ messageId, seatId, all }, scopeKey) => {
+    const cur = projectState(scopeKey)
+    let feed = [...(cur.meetingFeed ?? [])]
+    if (all) {
+      feed = feed.map((m) => ({
+        ...m,
+        unread: false,
+        decisionState: m.decisionState === 'pending' ? 'acknowledged' : m.decisionState
+      }))
+    } else if (messageId) {
+      feed = feed.map((m) =>
+        m.id === messageId
+          ? {
+              ...m,
+              unread: false,
+              decisionState: m.decisionState === 'pending' ? 'acknowledged' : m.decisionState
+            }
+          : m
+      )
+    } else if (seatId) {
+      feed = feed.map((m) =>
+        m.seatId === seatId
+          ? {
+              ...m,
+              unread: false,
+              decisionState: m.decisionState === 'pending' ? 'acknowledged' : m.decisionState
+            }
+          : m
+      )
+    }
+    const seats = cur.seats.map((s) => ({
+      ...s,
+      hasUnreadReply: feed.some((m) => m.seatId === s.id && m.unread)
+    }))
+    await saveState(scopeKey, { ...cur, seats, meetingFeed: feed })
+    return broadcastUpdate(false, scopeKey)
+  })
+
+  handle('studio.meetingSyncReports', async (_, scopeKey) => {
+    await refreshCliData(true)
+    const { addedCount } = await pollScope(scopeKey, true)
+    return { addedCount, snapshot: await broadcastUpdate(false, scopeKey) }
+  })
+
+  handle('studio.dispatchTask', async ({ seatId, prompt, taskTitle, newSession, focusWindow, attachments, autoHandoff = null }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const seat = cur.seats.find((s) => s.id === seatId)
     if (!seat) {
       return {
         outcome: { delivered: false, detail: '未找到该员工' },
-        snapshot: await buildSnapshot(false)
+        snapshot: await buildSnapshot(false, scopeKey)
       }
     }
-    const outcome = await dispatchSeat(cur, seat, prompt, taskTitle || `派活 · ${seat.title}`, {
+    const bossLogged = appendMeetingMessage(cur, {
+      id: `meeting_boss_${Date.now().toString(36)}`,
+      kind: 'boss',
+      autoHandoff,
+      createdAt: Date.now(),
+      authorName: '老板',
+      targetSeatIds: [seat.id],
+      targetNames: [seat.name],
+      content: `@${seat.name} ${prompt}`,
+      attachments: Array.isArray(attachments)
+        ? attachments.map((a: ComposerAttachment) => ({ name: a.name, absPath: a.absPath }))
+        : [],
+      unread: false,
+      decisionState: 'replied'
+    })
+    await saveState(scopeKey, bossLogged)
+    const outcome = await dispatchSeat(bossLogged, scopeKey, seat, prompt, taskTitle || `派活 · ${seat.title}`, {
       newSession,
+      autoHandoff,
       focusWindow,
       attachments
     })
-    const snapshot = await broadcastUpdate(true)
+    const snapshot = await broadcastUpdate(true, scopeKey)
     return { outcome, snapshot }
   })
 
-  handle('studio.searchWorkspaceFiles', async ({ seatId, query }) => {
-    const rootPath = await resolveWorkspaceRootForSeatId(seatId)
-    return searchWorkspaceFiles(rootPath, query || '')
+  handle('studio.searchWorkspaceFiles', async ({ query }, scopeKey) => {
+    if (!resolveWorktreeForScope(scopeKey)) return { rootPath: null, files: [] }
+    const rootPath = await workspaceRoot(scopeKey)
+    const result = await searchWorkspaceFiles(rootPath, query || '')
+    const root = await realpath(rootPath)
+    const safe = await Promise.all(result.files.map(async (file) => {
+      const resolved = await realpath(path.join(rootPath, file.path)).catch(() => null)
+      if (!resolved || isBotHomeWorkspace({ path: resolved })) return false
+      const rel = path.relative(root, resolved)
+      return !rel.startsWith('..') && !path.isAbsolute(rel)
+    }))
+    return { ...result, files: result.files.filter((_, i) => safe[i]) }
   })
 
-  handle('studio.saveAttachment', async ({ seatId, dataBase64, mimeType, fileName }) => {
-    const rootPath = await resolveWorkspaceRootForSeatId(seatId)
+  handle('studio.saveAttachment', async ({ dataBase64, mimeType, fileName }, scopeKey) => {
+    const rootPath = await workspaceRoot(scopeKey)
+    await assertLocalPath(rootPath, '.orca', 'studio-attachments')
     return saveImageAttachment({
       dataBase64,
       mimeType,
@@ -1986,76 +2579,78 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
   })
 
-  handle('studio.voiceStart', async () => voiceManager.startRecording())
+  let recordingOwner: string | null = null
+  handle('studio.voiceStart', async (_, scopeKey) => {
+    const result = await voiceManager.startRecording()
+    if (result.ok) recordingOwner = scopeKey
+    return result
+  })
 
-  handle('studio.voiceStop', async (input) => voiceManager.stopRecording(Boolean(input?.cancel)))
+  handle('studio.voiceStop', async (input, scopeKey) => {
+    if (recordingOwner !== scopeKey) return { ok: false, text: '', error: '当前项目没有正在进行的录音' }
+    recordingOwner = null
+    return voiceManager.stopRecording(Boolean(input?.cancel))
+  })
 
-  handle('studio.handoffOutput', async ({ fromSeatId, summary }) => {
-    const cur = await loadState()
+  handle('studio.handoffOutput', async ({ fromSeatId, summary }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const fromSeat = cur.seats.find((s) => s.id === fromSeatId)
     if (!fromSeat || !fromSeat.nextSeatId) {
       return {
         outcome: { delivered: false, detail: '未配置下一棒同事' },
-        snapshot: await buildSnapshot(false)
+        snapshot: await buildSnapshot(false, scopeKey)
       }
     }
     const nextSeat = cur.seats.find((s) => s.id === fromSeat.nextSeatId)
     if (!nextSeat) {
       return {
         outcome: { delivered: false, detail: '未找到下一棒同事' },
-        snapshot: await buildSnapshot(false)
+        snapshot: await buildSnapshot(false, scopeKey)
       }
     }
     const outcome = await dispatchSeat(
-      cur,
+      cur, scopeKey,
       nextSeat,
       `请承接 ${fromSeat.name} 的上游产出继续推进：\n${summary}`,
       `交接：${fromSeat.name} → ${nextSeat.name}`,
-      { upstreamSummary: summary }
+      { upstreamSummary: summary, handoffFromSeatId: fromSeat.id }
     )
-    const snapshot = await broadcastUpdate(true)
+    const latest = projectState(scopeKey)
+    const withHandoff = appendMeetingMessage(latest, {
+      id: `meeting_handoff_${fromSeat.id}_${Date.now().toString(36)}`,
+      kind: 'handoff',
+      createdAt: Date.now(),
+      authorName: '老板指挥台',
+      seatId: fromSeat.id,
+      targetSeatIds: [nextSeat.id],
+      targetNames: [nextSeat.name],
+      content: `交接流转：已将「${fromSeat.name}」的产出交给「${nextSeat.name}」`,
+      unread: false,
+      decisionState: 'forwarded'
+    })
+    await saveState(scopeKey, withHandoff)
+    const snapshot = await broadcastUpdate(true, scopeKey)
     return { outcome, snapshot }
   })
 
-  handle('studio.readEmployeeOutput', async ({ seatId }) => {
+  handle('studio.readEmployeeOutput', async ({ seatId }, scopeKey) => {
     await refreshCliData(true)
-    const cur = await loadState()
+    const cur = projectState(scopeKey)
     const seat = cur.seats.find((s) => s.id === seatId)
     if (!seat) return { ok: false, state: null, text: '未找到该员工' }
-    const botSession =
-      seat.bindingKind === 'orca-bot' && seat.botName
-        ? cachedSessions
-            .filter((s) => s.workspace === seat.botName || s.title === seat.botName)
-            .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]
-        : undefined
-    let sessionId =
-      seat.activeSessionId ||
-      (botSession?.orcaSessionId ? `orca_session_id:${botSession.orcaSessionId}` : null)
-    let botHomeLastSaid: string | null = null
-    if (!sessionId && seat.bindingKind === 'orca-bot' && seat.botName) {
-      const chats = await fetchOfficialBotChats(seat.botName)
-      const homeChat = chats.find((c) => c.home && !c.closed) ?? chats[0]
-      if (homeChat?.id) {
-        sessionId = toOrcaSessionHandle(homeChat.id)
-        botHomeLastSaid = homeChat.lastSaid ?? null
+    const rt = company.scopes[scopeKey].seatRuntime[seatId]
+    const id = rt?.sessionId
+    if (id && canUseSessionForScope(id, scopeKey, seatId)) {
+      const res = await sessions.readAgentSessionOutput?.(id)
+      if (res?.ok && !isSilentBotReply(res.text)) return res
+      const session = findSessionForScopedSeat(scopeKey, seatId, rt)
+      let text = session?.lastAssistantMessage
+      if (!text && seat.bindingKind === 'orca-bot' && seat.botName) {
+        const chat = await sessions.fetchOfficialBotChatBySessionId?.(seat.botName, id)
+        if (chat && !chat.home && normalizeSessionUuid(chat.id) === normalizeSessionUuid(id)) text = chat.lastSaid
       }
-    }
-    if (sessionId) {
-      const res = await readAgentSessionOutput(sessionId)
-      if (res.ok && res.text) {
-        const nextSeats = cur.seats.map((s) =>
-          s.id === seat.id ? { ...s, activeSessionId: sessionId, lastReplyText: res.text, lastReplyAt: Date.now() } : s
-        )
-        await saveState({ ...cur, seats: nextSeats })
-        return res
-      }
-    }
-    if (botHomeLastSaid) {
-      return {
-        ok: true,
-        state: 'done',
-        text: botHomeLastSaid,
-        turns: [{ role: 'assistant', text: botHomeLastSaid }]
+      if (text && !isSilentBotReply(text)) {
+        return { ok: true, state: session?.state ?? 'done', text, turns: [{ role: 'assistant', text }] }
       }
     }
     if (seat.lastReplyText) {
@@ -2066,25 +2661,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         turns: [{ role: 'assistant', text: seat.lastReplyText }]
       }
     }
-    if (botSession?.lastAssistantMessage) {
-      return {
-        ok: true,
-        state: botSession.state ?? 'done',
-        text: botSession.lastAssistantMessage,
-        turns: [{ role: 'assistant', text: botSession.lastAssistantMessage }]
-      }
-    }
+
     return { ok: false, state: null, text: '暂未收到回答，可在底部直接派活。', turns: [] }
   })
 
-  handle('studio.openEmployeeChat', async ({ seatId }) => {
-    const cur = await loadState()
+  handle('studio.openEmployeeChat', async ({ seatId }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const seat = cur.seats.find((s) => s.id === seatId)
     if (!seat) return { opened: false, message: '未找到该员工' }
-    if (seat.bindingKind === 'orca-bot' && seat.botName) {
-      return openOfficialBotChat(seat.botName)
+    const scopedSessionId = company.scopes[scopeKey].seatRuntime[seatId]?.sessionId
+    if (!scopedSessionId || !canUseSessionForScope(scopedSessionId, scopeKey, seatId)) {
+      return { opened: false, message: '该员工在本项目尚无专属对话，请先派活。' }
     }
-    const target = await resolveWorktreeSelectorForSeat(seat)
+    if (seat.bindingKind === 'orca-bot' && seat.botName) {
+      return (sessions.openOfficialBotChat ?? openOfficialBotChat)(seat.botName, scopedSessionId)
+    }
+    const target = resolveWorktreeForScope(scopeKey)
     if (target?.workspaceId && orca.host.has('workspace.open')) {
       await orca.host.call('workspace.open', { workspaceId: target.workspaceId })
       return { opened: true, message: `已前往工作区「${target.workspaceName}」查看详情` }
@@ -2092,8 +2684,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { opened: false, message: '未找到对应的工作区' }
   })
 
-  handle('studio.createRun', async ({ title, objective, startSeatId, seatIds }) => {
-    const cur = await loadState()
+  handle('studio.createRun', async ({ title, objective, startSeatId, seatIds }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const steps = buildWorkflowSteps(cur, startSeatId, seatIds)
     const run: WorkflowRun = {
       id: 'run_' + Date.now().toString(36),
@@ -2104,21 +2696,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       updatedAt: Date.now(),
       steps
     }
-    const nextState = await saveState({ ...cur, runs: [run, ...cur.runs].slice(0, 40) })
+    const nextState = await saveState(scopeKey, { ...cur, runs: [run, ...cur.runs].slice(0, 40) })
     const firstSeatId = steps[0]?.seatId
     const firstSeat = firstSeatId ? cur.seats.find((s) => s.id === firstSeatId) : undefined
     const outcome = firstSeat
-      ? await dispatchSeat(nextState, firstSeat, run.objective, `立项 · ${run.title}`)
+      ? await dispatchSeat(nextState, scopeKey, firstSeat, run.objective, `立项 · ${run.title}`)
       : { delivered: false, detail: '请先添加至少一位流水线员工' }
-    return { snapshot: await broadcastUpdate(true), runId: run.id, outcome }
+    return { snapshot: await broadcastUpdate(true, scopeKey), runId: run.id, outcome }
   })
 
-  handle('studio.advanceStep', async (input) => {
-    const cur = await loadState()
+  handle('studio.advanceStep', async (input, scopeKey) => {
+    const cur = projectState(scopeKey)
     const run = cur.runs.find((r) => r.id === input.runId)
-    if (!run) return { snapshot: await buildSnapshot(false), outcome: null, message: '未找到流水线' }
+    if (!run) return { snapshot: await buildSnapshot(false, scopeKey), outcome: null, message: '未找到流水线' }
     const idx = run.steps.findIndex((s) => s.id === input.stepId)
-    if (idx < 0) return { snapshot: await buildSnapshot(false), outcome: null, message: '未找到节点' }
+    if (idx < 0) return { snapshot: await buildSnapshot(false, scopeKey), outcome: null, message: '未找到节点' }
     const step = run.steps[idx]
     const seat = cur.seats.find((s) => s.id === step.seatId)
     let outcome: DispatchOutcome | null = null
@@ -2126,7 +2718,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       step.status = 'in_progress'
       step.bossFeedback = input.bossFeedback || '请按反馈修改'
       if (seat) {
-        outcome = await dispatchSeat(cur, seat, run.objective, `打回修改 · ${run.title}`, {
+        outcome = await dispatchSeat(cur, scopeKey, seat, run.objective, `打回修改 · ${run.title}`, {
           bossFeedback: step.bossFeedback
         })
       }
@@ -2143,8 +2735,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         next.startedAt = Date.now()
         const nextSeat = cur.seats.find((s) => s.id === next.seatId)
         if (nextSeat) {
-          outcome = await dispatchSeat(cur, nextSeat, run.objective, `接力 · ${run.title}`, {
-            upstreamSummary: step.artifactSummary
+          outcome = await dispatchSeat(cur, scopeKey, nextSeat, run.objective, `接力 · ${run.title}`, {
+            upstreamSummary: step.artifactSummary,
+            handoffFromSeatId: step.seatId
           })
         }
       } else {
@@ -2152,8 +2745,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     run.updatedAt = Date.now()
-    await saveState({ ...cur, runs: [...cur.runs] })
-    return { snapshot: await broadcastUpdate(true), outcome, message: '流水线已更新' }
+    await saveState(scopeKey, { ...(projectState(scopeKey)), runs: [...cur.runs] })
+    return { snapshot: await broadcastUpdate(true, scopeKey), outcome, message: '流水线已更新' }
   })
 
   handle('studio.searchSkills', async ({ query }) => {
@@ -2161,38 +2754,40 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { skills }
   })
 
-  handle('studio.installSkills', async ({ seatId, skills }: PluginRequestInput<'studio.installSkills'>) => {
-    const cur = await loadState()
+  handle('studio.installSkills', async ({ seatId, skills }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const { employeesRoot } = await readSettings()
     const seat = cur.seats.find((s) => s.id === seatId)
     if (!seat) {
-      return { installed: [], skipped: skills.map((s) => s.slug), snapshot: await buildSnapshot(false) }
+      return { installed: [], skipped: skills.map((s: { slug: string }) => s.slug), snapshot: await buildSnapshot(false, scopeKey) }
     }
     const homeDir = resolveSeatHomeDir(seat, employeesRoot)
     const { installed, skipped } = await installSkillsToHome(homeDir, skills)
-    const snapshot = await broadcastUpdate(false)
+    if (installed.length) await saveState(scopeKey, cur, true)
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return { installed, skipped, snapshot }
   })
 
-  handle('studio.removeSkill', async ({ seatId, slug }) => {
-    const cur = await loadState()
+  handle('studio.removeSkill', async ({ seatId, slug }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const { employeesRoot } = await readSettings()
     const seat = cur.seats.find((s) => s.id === seatId)
-    if (!seat) return { removed: false, snapshot: await buildSnapshot(false) }
+    if (!seat) return { removed: false, snapshot: await buildSnapshot(false, scopeKey) }
     const homeDir = resolveSeatHomeDir(seat, employeesRoot)
     const removed = await removeSkillFromHome(homeDir, slug)
-    const snapshot = await broadcastUpdate(false)
+    if (removed) await saveState(scopeKey, cur, true)
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return { removed, snapshot }
   })
 
-  handle('studio.bindSeatToOfficialBot', async ({ seatId, botId }) => {
+  handle('studio.bindSeatToOfficialBot', async ({ seatId, botId }, scopeKey) => {
     await refreshCliData(true)
-    const cur = await loadState()
+    const cur = projectState(scopeKey)
     const { employeesRoot } = await readSettings()
     const seat = cur.seats.find((s) => s.id === seatId)
     const bot = cachedBots.find((b) => b.id === botId || b.name === botId)
     if (!seat || !bot) {
-      return { snapshot: await buildSnapshot(false), message: '未找到对应员工或官方 Bot' }
+      return { snapshot: await buildSnapshot(false, scopeKey), message: '未找到对应员工或官方 Bot' }
     }
     const oldHome = resolveSeatHomeDir(seat, employeesRoot)
     const realBotHome = bot.homePath ?? (await resolveOfficialBotHomeDirById(bot.id))
@@ -2201,8 +2796,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       bindingKind: 'orca-bot',
       botId: bot.id,
       botName: bot.name,
-      workspacePath: realBotHome ?? undefined,
-      workspaceId: bot.workspaceId ?? undefined,
+      botHomePath: realBotHome ?? null,
+      botFolderWorkspaceId: bot.workspaceId ?? null,
       activeSessionId: null,
       migratedLegacyToBot: realBotHome ? 2 : undefined
     }
@@ -2217,19 +2812,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }).catch(() => {})
     }
     const nextSeats = cur.seats.map((s) => (s.id === seatId ? updatedSeat : s))
-    await saveState({ ...cur, seats: nextSeats })
-    const snapshot = await broadcastUpdate(false)
+    await saveState(scopeKey, { ...cur, seats: nextSeats })
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return {
       snapshot,
       message: `已将「${seat.name}」绑定到左侧官方 Bot「${bot.name}」（迁移 ${mig.migratedSkills.length} 项技能、${mig.migratedRules} 条规则）`
     }
   })
 
-  handle('studio.syncOfficialBots', async () => {
+  handle('studio.syncOfficialBots', async (_, scopeKey) => {
     await refreshCliData(true)
-    const cur = await loadState()
-    const res = await autoLinkOfficialBots(cur)
-    const snapshot = await broadcastUpdate(false)
+    const cur = projectState(scopeKey)
+    const res = await autoLinkOfficialBots(scopeKey, cur)
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return {
       snapshot,
       linked: res.linked,
@@ -2240,9 +2835,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
-  handle('studio.proposeOfficialBots', async (input) => {
+  handle('studio.proposeOfficialBots', async (input, scopeKey) => {
     await refreshCliData(true)
-    const cur = await loadState()
+    const cur = projectState(scopeKey)
     const unbound = cur.seats.filter((s) => s.bindingKind !== 'orca-bot')
     const requestedIds = Array.isArray(input?.seatIds) && input.seatIds.length > 0 ? new Set(input.seatIds) : null
     const targets = (requestedIds ? unbound.filter((s) => requestedIds.has(s.id)) : unbound).sort(
@@ -2250,7 +2845,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     )
     if (targets.length === 0) {
       return {
-        snapshot: await buildSnapshot(false),
+        snapshot: await buildSnapshot(false, scopeKey),
         delivered: true,
         proposerBotName: null,
         count: 0,
@@ -2267,7 +2862,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     if (!proposer) {
       return {
-        snapshot: await buildSnapshot(false),
+        snapshot: await buildSnapshot(false, scopeKey),
         delivered: false,
         proposerBotName: null,
         count: targets.length,
@@ -2303,7 +2898,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       '全部提议卡片发完后，简短回复「已弹出全部创建卡片，请在上方逐个点击 Create bot；点击后 2.5D 办公室会自动绑定并迁移各自的全部技能包与规则」。'
     ].join('\n')
 
-    const res = await dispatchToOfficialBot({
+    const res = await dispatchToOfficialBotHomeChat({
       botName: proposer.name,
       subject: `批量提议创建 ${targets.length} 位官方 Bot 员工`,
       body,
@@ -2319,7 +2914,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    const snapshot = await broadcastUpdate(false)
+    const snapshot = await broadcastUpdate(false, scopeKey)
     return {
       snapshot,
       delivered: res.delivered,
@@ -2331,8 +2926,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
-  handle('studio.readEmployeeMemory', async ({ seatId }) => {
-    const cur = await loadState()
+  handle('studio.readEmployeeMemory', async ({ seatId }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const { employeesRoot } = await readSettings()
     const seat = cur.seats.find((s) => s.id === seatId)
     if (!seat) {
@@ -2349,8 +2944,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await ensureEmployeeHomeFiles(homeDir, seat, {
       preserveExistingSoul: seat.bindingKind === 'orca-bot'
     })
+    const meta = company.scopes[scopeKey].meta
+    await ensureProjectMemoryFile(homeDir, seat.name, meta)
+    const project = await readProjectMemoryForHome(homeDir, meta)
     const mem = await readMemoryFilesForHome(homeDir)
+    const suspectedGlobalLeakLines = detectProjectMemoryLeakLines(mem.memoryMd, meta)
     return {
+      scopeKey,
+      projectName: meta.workspaceName,
+      projectMemoryPath: project.filePath,
+      projectMemoryMd: project.content,
+      suspectedGlobalLeakLines,
       seatId: seat.id,
       seatName: seat.name,
       homeDir,
@@ -2360,20 +2964,130 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
-  handle('studio.saveEmployeeMemory', async ({ seatId, memoryMd }) => {
-    const cur = await loadState()
+  handle('studio.saveEmployeeMemory', async ({ seatId, memoryMd, target, scopeKey: explicitKey }, scopeKey) => {
+    const cur = projectState(scopeKey)
     const { employeesRoot } = await readSettings()
     const seat = cur.seats.find((s) => s.id === seatId)
-    if (!seat) return { ok: false, snapshot: await buildSnapshot(false), message: '未找到该员工' }
+    if (!seat) return { ok: false, snapshot: await buildSnapshot(false, scopeKey), message: '未找到该员工' }
     const homeDir = resolveSeatHomeDir(seat, employeesRoot)
-    await saveMemoryMdForHome(homeDir, memoryMd || '')
-    const snapshot = await broadcastUpdate(false)
-    return { ok: true, snapshot, message: `已保存「${seat.name}」的长期记忆 (MEMORY.md)` }
+    const project = target === 'project' || (!target && explicitKey)
+    if (project) await saveProjectMemoryForHome(homeDir, company.scopes[scopeKey].meta, memoryMd || '')
+    else {
+      await saveMemoryMdForHome(homeDir, memoryMd || '')
+      await saveState(scopeKey, cur, true)
+    }
+    const snapshot = await broadcastUpdate(false, scopeKey)
+    return { ok: true, snapshot, message: `已保存「${seat.name}」的${project ? '本项目专属记忆' : '通用记忆 (MEMORY.md)'}` }
   })
 
-  void buildSnapshot(true).catch((err) => {
-    orca.log(`Initial studio snapshot warning: ${err instanceof Error ? err.message : String(err)}`)
+  handle('studio.moveMemoryLeaksToProject', async ({ seatId }, scopeKey) => {
+    const cur = projectState(scopeKey)
+    const { employeesRoot } = await readSettings()
+    const seat = cur.seats.find((s) => s.id === seatId)
+    const meta = company.scopes[scopeKey].meta
+    if (!seat) {
+      return {
+        movedCount: 0,
+        memory: {
+          scopeKey,
+          projectName: meta.workspaceName,
+          seatId,
+          seatName: '',
+          homeDir: '',
+          isOfficialBot: false,
+          memoryMd: '',
+          journalFiles: [],
+          suspectedGlobalLeakLines: []
+        },
+        snapshot: await buildSnapshot(false, scopeKey),
+        message: '未找到该员工'
+      }
+    }
+    const homeDir = resolveSeatHomeDir(seat, employeesRoot)
+    await ensureEmployeeHomeFiles(homeDir, seat, { preserveExistingSoul: seat.bindingKind === 'orca-bot' })
+    const moved = await moveProjectMemoryLeaks(homeDir, seat.name, meta)
+    if (moved.movedCount > 0) {
+      await saveState(scopeKey, cur, true)
+    }
+    const mem = await readMemoryFilesForHome(homeDir)
+    const snapshot = await broadcastUpdate(false, scopeKey)
+    return {
+      movedCount: moved.movedCount,
+      memory: {
+        scopeKey,
+        projectName: meta.workspaceName,
+        projectMemoryPath: moved.projectMemoryPath,
+        projectMemoryMd: moved.projectMemoryMd,
+        suspectedGlobalLeakLines: detectProjectMemoryLeakLines(mem.memoryMd, meta),
+        seatId: seat.id,
+        seatName: seat.name,
+        homeDir,
+        isOfficialBot: seat.bindingKind === 'orca-bot',
+        memoryMd: mem.memoryMd,
+        journalFiles: mem.journalFiles
+      },
+      snapshot,
+      message:
+        moved.movedCount > 0
+          ? `已将 ${moved.movedCount} 条「${meta.workspaceName}」相关记录从通用记忆安全移入本项目专属记忆`
+          : '通用记忆很干净，无需迁移'
+    }
   })
+
+  handle('studio.resetScopeSessions', async (_, scopeKey) => {
+    const scope = company.scopes[scopeKey]
+    let resetCount = 0
+    for (const seatId of Object.keys(scope.seatRuntime)) {
+      if (clearScopedSession(scopeKey, seatId)) resetCount += 1
+    }
+    scope.updatedAt = company.updatedAt = Date.now()
+    await persist()
+    const snapshot = await broadcastUpdate(false, scopeKey)
+    return {
+      resetCount,
+      snapshot,
+      message:
+        resetCount > 0
+          ? `已重置「${scope.meta.workspaceName}」的 ${resetCount} 条员工独立会话（会议记录与项目记忆已保留，不影响其他项目）`
+          : `「${scope.meta.workspaceName}」当前无待重置的会话`
+    }
+  })
+
+  handle('studio.pruneMissingScopes', async (_, scopeKey) => {
+    const { live } = await listScopes()
+    const liveKeys = new Set(live.map((m) => m.scopeKey))
+    const removedNames: string[] = []
+    for (const [key, sc] of Object.entries(company.scopes)) {
+      if (key === scopeKey || liveKeys.has(key)) continue
+      const p = sc.meta.workspacePath
+      if (!p) continue
+      const missing = await stat(p).then(() => false, () => true)
+      if (!missing) continue
+      for (const seatId of Object.keys(sc.seatRuntime)) {
+        clearScopedSession(key, seatId)
+      }
+      delete company.scopes[key]
+      recentSnapshots.delete(key)
+      lastBroadcastSig.delete(key)
+      removedNames.push(sc.meta.workspaceName || key)
+    }
+    if (removedNames.length > 0) {
+      company.updatedAt = Date.now()
+      await persist()
+    }
+    const snapshot = await broadcastUpdate(false, scopeKey)
+    return {
+      removedCount: removedNames.length,
+      removedNames,
+      snapshot,
+      message:
+        removedNames.length > 0
+          ? `已清理 ${removedNames.length} 个已失效项目的历史作用域：${removedNames.join('、')}`
+          : '当前没有已失效的历史项目作用域'
+    }
+  })
+
+  return { pollWorkingSeats }
 }
 
 export function deactivate(): void {

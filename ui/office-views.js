@@ -1,7 +1,7 @@
 export const POLICY_META = {
   report_to_boss: { short: '汇报老板' },
-  auto_handoff: { short: '直交下一人' },
-  cc_and_handoff: { short: '抄送直交' }
+  auto_handoff: { short: '直交下一棒' },
+  cc_and_handoff: { short: '抄送并直交' }
 }
 
 export const HAIR_STYLES = [
@@ -48,7 +48,7 @@ export const ROLE_PRESETS = [
     policy: 'auto_handoff',
     skills: ['ui-design-system', 'interactive-prototype'],
     lookIdx: 1,
-    purpose: '负责视觉风格、界面组件规范与交互原型。'
+    purpose: '负责视觉风格、界面组件规范与高保真交互原型。'
   },
   {
     roleId: 'dev',
@@ -89,11 +89,11 @@ export const ROLE_PRESETS = [
   {
     roleId: 'hr',
     name: '安人事',
-    title: '人事专家',
+    title: '人事 · 技能与规则官',
     policy: 'report_to_boss',
     skills: ['hr-skill-hunter'],
     lookIdx: 4,
-    purpose: '负责为员工制定岗位规则、搜寻并安装专属 Skills。'
+    purpose: '负责为员工制定岗位规则、搜寻并安装专属 Skills 与组织编制安排。'
   },
   {
     roleId: 'custom',
@@ -105,6 +105,22 @@ export const ROLE_PRESETS = [
     purpose: ''
   }
 ]
+
+const DECISION_META = {
+  pending: { label: '待处理', cls: 'pending' },
+  replied: { label: '已回复', cls: 'replied' },
+  forwarded: { label: '已转交', cls: 'forwarded' },
+  acknowledged: { label: '已阅', cls: 'ack' },
+  rejected: { label: '已打回', cls: 'rejected' }
+}
+
+const IMAGE_ATTACH_SVG = `
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect width="18" height="18" x="3" y="3" rx="3" ry="3"></rect>
+    <circle cx="9" cy="9" r="2"></circle>
+    <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path>
+  </svg>
+`
 
 export function esc(str) {
   return String(str ?? '')
@@ -141,6 +157,7 @@ export function renderSafeMarkdown(raw) {
 
   const inline = (line) =>
     line
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<span class="md-link" title="$2">$1</span>')
       .replace(/`([^`]+)`/g, '<code>$1</code>')
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
 
@@ -178,7 +195,7 @@ export function renderSafeMarkdown(raw) {
   return out.join('')
 }
 
-function getModelPickerOptions(catalog, selectedAgent, selectedModel, selectedEffort) {
+function getModelPickerOptions(catalog, selectedAgent, selectedModel) {
   const agents =
     catalog.length > 0
       ? catalog
@@ -198,8 +215,7 @@ export function renderAgentModelPickers(catalog, selectedAgent, selectedModel, s
   const { agents, activeAgent, models, activeModel, efforts } = getModelPickerOptions(
     catalog,
     selectedAgent,
-    selectedModel,
-    selectedEffort
+    selectedModel
   )
   return `
     <div class="field-row" style="grid-template-columns:repeat(3,minmax(0,1fr));">
@@ -225,12 +241,12 @@ export function renderAgentModelPickers(catalog, selectedAgent, selectedModel, s
                       `<option value="${esc(m.id)}" ${m.id === activeModel?.id ? 'selected' : ''}>${esc(m.label)}</option>`
                   )
                   .join('')
-              : `<option value="">默认</option>`
+              : '<option value="">默认</option>'
           }
         </select>
       </div>
       <div class="field-group">
-        <div class="field-label">思考</div>
+        <div class="field-label">思考强度</div>
         <select class="select" id="${prefix}-effort" ${efforts.length === 0 ? 'disabled' : ''}>
           ${
             efforts.length > 0
@@ -240,7 +256,7 @@ export function renderAgentModelPickers(catalog, selectedAgent, selectedModel, s
                       `<option value="${esc(e.value)}" ${e.value === (selectedEffort || activeModel?.defaultEffort) ? 'selected' : ''}>${esc(e.label)}</option>`
                   )
                   .join('')
-              : `<option value="">标准</option>`
+              : '<option value="">标准</option>'
           }
         </select>
       </div>
@@ -248,27 +264,56 @@ export function renderAgentModelPickers(catalog, selectedAgent, selectedModel, s
   `
 }
 
-export function renderProjectMenu(snap) {
-  const activeId = snap.state.activeProjectId || null
-  const items = [
-    { id: '', name: '跟随当前工作区', path: snap.activeWorkspaceName || '' },
-    ...snap.projects
-  ]
+export function renderProjectMenu(snap, mode, follow, confirmReset = false) {
+  const sidebar = mode === 'sidebar'
+  const items = (snap.scopes || []).filter((scope) => (scope.workspacePath || scope.projectId) && !scope.pathMissing)
+  const missingCount = (snap.scopes || []).filter((scope) => scope.pathMissing && scope.scopeKey !== snap.scopeKey).length
   return `
     <div class="project-menu" id="project-menu">
-      ${items
-        .map((p) => {
-          const isActive = (p.id || null) === activeId
-          return `
-            <button type="button" class="project-menu-item${isActive ? ' active' : ''}" data-pick-project="${esc(p.id)}">
-              <span>${esc(p.name)}</span>
-              ${p.path ? `<span class="project-menu-path">${esc(p.path)}</span>` : ''}
-            </button>
-          `
-        })
-        .join('')}
+      ${sidebar
+        ? `<button type="button" class="project-menu-item${follow ? ' active' : ''}" data-pick-project="">自动跟随当前工作区</button>`
+        : '<div class="scope-menu-note">切换项目将在新标签页打开独立大厅，当前标签页保持锁定。</div>'}
+      ${items.map((item) => {
+        const active = item.scopeKey === snap.scopeKey && !follow
+        const stats = [
+          item.workingCount > 0 ? `<span class="scope-mini-stat working">● ${item.workingCount}忙</span>` : '',
+          item.unreadCount > 0 ? `<span class="scope-mini-stat unread">${item.unreadCount}待</span>` : ''
+        ].filter(Boolean).join('')
+        return `
+          <button type="button" class="project-menu-item${active ? ' active' : ''}"
+            data-pick-project="${esc(item.scopeKey)}" title="${esc(item.workspacePath)}">
+            <span class="project-menu-row">
+              <span class="truncate">${esc(item.workspaceName)}</span>
+              ${stats ? `<span class="project-menu-stats">${stats}</span>` : ''}
+            </span>
+            <span class="project-menu-path">${esc(item.workspacePath)}</span>
+          </button>`
+      }).join('')}
+      <div class="project-menu-foot">
+        ${snap.activeScope?.workspacePath ? `<div class="project-menu-curpath" title="${esc(snap.activeScope.workspacePath)}">${esc(snap.activeScope.workspacePath)}</div>` : ''}
+        <div class="project-menu-actions">
+          <button type="button" class="project-menu-util${confirmReset ? ' danger' : ''}" id="btn-reset-scope-sessions" title="清空当前项目所有员工的对话上下文（保留会议记录与项目记忆，不影响其他项目）">
+            ${confirmReset ? '⚠ 确认重置本项目会话？' : '🔄 重置本项目会话'}
+          </button>
+          ${
+            missingCount > 0
+              ? `<button type="button" class="project-menu-util" id="btn-prune-missing-scopes" title="清理磁盘目录已删除的旧项目作用域">🧹 清理失效项目 (${missingCount})</button>`
+              : ''
+          }
+        </div>
+      </div>
     </div>
   `
+}
+
+function renderSameProjectBusyHint(snap, excludeSeatIds = []) {
+  const skip = new Set(excludeSeatIds)
+  const busyOthers = (snap.liveSeats || []).filter(
+    (s) => s.liveStatus === 'working' && !s.seat.locked && s.seat.roleId !== 'hr' && !skip.has(s.seat.id)
+  )
+  if (busyOthers.length === 0) return ''
+  const names = busyOthers.slice(0, 2).map((s) => s.seat.name).join('、') + (busyOthers.length > 2 ? '等' : '')
+  return `<div class="same-project-busy-hint">⚠ ${esc(names)} 正在「${esc(snap.activeScope.workspaceName)}」执行中，并发改同一目录代码请注意文件冲突</div>`
 }
 
 export function renderWorkingStrip(liveSeats, compact = false) {
@@ -496,14 +541,6 @@ export function renderVoiceControlMarkup(voice, targetKey) {
   `
 }
 
-const IMAGE_ATTACH_SVG = `
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <rect width="18" height="18" x="3" y="3" rx="3" ry="3"></rect>
-    <circle cx="9" cy="9" r="2"></circle>
-    <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path>
-  </svg>
-`
-
 export function renderOfficialBotSyncBar(snap, ui, compact = false) {
   const seats = snap.liveSeats ?? []
   if (seats.length === 0) return ''
@@ -521,7 +558,7 @@ export function renderOfficialBotSyncBar(snap, ui, compact = false) {
               ? compact
                 ? `<strong>${botCount}/${seats.length}</strong> 已接官方 Bots`
                 : `<strong>${botCount}/${seats.length}</strong> 位已接入左侧官方 Bots（完整记忆 MEMORY.md / MCP）`
-              : `请先在左侧 Bots 点「＋」建首个官方 Bot（如安人事），即可一键同步全员`
+              : '请先在左侧 Bots 点「＋」建首个官方 Bot（如安人事），即可一键同步全员'
           }
         </span>
       </div>
@@ -537,68 +574,514 @@ export function renderOfficialBotSyncBar(snap, ui, compact = false) {
   `
 }
 
+function renderUnifiedSeatPillRow(snap, selected, compact) {
+  const seats = snap.liveSeats ?? []
+  const isMeeting = !selected
+  const unread = snap.meetingUnreadCount || 0
+  return `
+    <div class="seat-pill-row">
+      <button
+        type="button"
+        class="seat-pill meeting-pill${isMeeting ? ' selected' : ''}"
+        data-meeting-home="1"
+        title="返回集成会议大厅，查看全员汇报与调度"
+      >
+        <span>🏛️ 会议大厅</span>
+        <span class="meeting-unread-badge" id="meeting-pill-badge" style="${unread > 0 ? '' : 'display:none;'}">${unread}</span>
+      </button>
+      ${seats
+        .map((ls) => {
+          const isSel = selected && ls.seat.id === selected.seat.id
+          const isHr = Boolean(ls.seat.locked || ls.seat.roleId === 'hr')
+          const dotCol =
+            ls.liveStatus === 'replied'
+              ? '#229662'
+              : ls.liveStatus === 'working'
+                ? '#0ea5e9'
+                : ls.liveStatus === 'approval'
+                  ? '#d98824'
+                  : isHr
+                    ? '#229662'
+                    : '#b5a898'
+          return `
+            <button
+              type="button"
+              class="seat-pill${isSel ? ' selected' : ''}${ls.liveStatus === 'replied' ? ' replied' : ''}${ls.liveStatus === 'working' ? ' working' : ''}"
+              data-select-seat="${esc(ls.seat.id)}"
+            >
+              <span class="seat-avatar" style="background:${esc(ls.seat.look.outfitColor || '#7cb5ec')}">${esc(ls.seat.name.slice(0, 1))}</span>
+              <span>${esc(ls.seat.name)}</span>
+              ${ls.isOfficialBot ? '<span class="bot-badge">BOT</span>' : ''}
+              ${ls.busyInOtherScopes?.length ? `<span class="other-scope-busy">另在 ${esc(ls.busyInOtherScopes.join('、'))} 忙碌</span>` : ''}
+              <span class="seat-live-indicator">
+                ${
+                  ls.liveStatus === 'working'
+                    ? '<span class="spin-ring" style="width:10px;height:10px;border-width:1.6px;"></span>'
+                    : `<span class="status-dot" style="background:${dotCol}"></span>`
+                }
+              </span>
+            </button>
+          `
+        })
+        .join('')}
+      <button type="button" class="seat-pill-bot" id="btn-empty-hire">＋ 添加员工</button>
+      ${
+        !compact
+          ? (snap.unassignedBots ?? [])
+              .map(
+                (b) =>
+                  `<button type="button" class="seat-pill-bot" data-assign-bot="${esc(b.id)}" title="拉入左侧官方 Bot 到 2.5D 办公室">＋ Bot:${esc(b.name)}</button>`
+              )
+              .join('')
+          : ''
+      }
+    </div>
+  `
+}
+
+function formatMsgTime(ts) {
+  if (!ts) return ''
+  try {
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
+export function extractMentionedSeatIds(draft, liveSeats) {
+  const text = String(draft || '')
+  const matched = new Set()
+  const hasAll = /(?:^|\s)@(?:全员|all)(?=\s|$|[，。！？,!?])/i.test(text)
+  if (hasAll) {
+    for (const ls of liveSeats) {
+      if (!ls.seat.locked && ls.seat.roleId !== 'hr') matched.add(ls.seat.id)
+    }
+  }
+  const byName = new Map(liveSeats.map((ls) => [ls.seat.name.toLowerCase(), ls.seat.id]))
+  for (const m of text.matchAll(/@([^\s@，。！？,!?]+)/g)) {
+    const token = String(m[1] || '').trim().toLowerCase()
+    const id = byName.get(token)
+    if (id) matched.add(id)
+  }
+  return { hasAll, seatIds: [...matched] }
+}
+
+export function computeHandoffToggleState(targetSeats, allLiveSeats, overrideVal) {
+  const liveById = new Map(allLiveSeats.map(({ seat }) => [seat.id, seat]))
+  const nextIds = new Set()
+  let defaultEnabled = false
+  for (const { seat } of targetSeats) {
+    if (!seat.nextSeatId || seat.nextSeatId === seat.id || !liveById.has(seat.nextSeatId)) continue
+    nextIds.add(seat.nextSeatId)
+    if (seat.handoffPolicy === 'auto_handoff' || seat.handoffPolicy === 'cc_and_handoff') {
+      defaultEnabled = true
+    }
+  }
+  const hasWorkflowLink = nextIds.size > 0
+  const enabled = hasWorkflowLink && (overrideVal ?? defaultEnabled)
+  const nextName = nextIds.size === 1 ? liveById.get([...nextIds][0]).name : '下一棒'
+  return { hasWorkflowLink, defaultEnabled, enabled, nextName }
+}
+
+export function renderHandoffToggleMarkup(id, targetSeats, allLiveSeats, overrideVal, compact = false) {
+  const { hasWorkflowLink, enabled, nextName } = computeHandoffToggleState(targetSeats, allLiveSeats, overrideVal)
+  let label = '交下一棒'
+  let title = '当前未配置下一棒工作流，完成后默认直接汇报给你'
+  if (enabled) {
+    label = compact ? '交下一棒' : `交${nextName}`
+    title = `本次完成后自动交给${nextName}；点击改为仅汇报给我`
+  } else if (hasWorkflowLink) {
+    label = compact ? '仅汇报我' : '交下一棒 · 关'
+    title = '本次完成后仅直接汇报给我，不交给下一棒；点击重新开启'
+  }
+  return `<button type="button" class="composer-chip handoff-toggle${enabled ? ' active' : ''}"
+    id="${esc(id)}" title="${esc(title)}" aria-pressed="${enabled}"${hasWorkflowLink ? '' : ' disabled'}>
+    <span class="handoff-dot"></span><span>${esc(label)}</span></button>`
+}
+
+export function renderMeetingWorkingMarkup(snap, compact = false) {
+  const working = (snap.liveSeats ?? []).filter((s) => s.liveStatus === 'working')
+  if (working.length === 0) return ''
+  return renderWorkingStrip(working, compact)
+}
+
+export const MEETING_DEFAULT_LIMIT = 10
+
+export function renderMeetingFeedMarkup(snap, ui, compact = false) {
+  const seats = snap.liveSeats ?? []
+  const feed = Array.isArray(snap.state.meetingFeed) ? snap.state.meetingFeed : []
+  const filter = ui.meetingFilter || 'all'
+  const q = String(ui.meetingSearch || '').trim().toLowerCase()
+  const employeeFilter = ui.meetingEmployeeFilter || ''
+  const expanded = ui.expandedFeedIds instanceof Set ? ui.expandedFeedIds : new Set()
+
+  const visible = feed
+    .filter((m) => {
+      if (filter === 'todo' && !(m.unread || m.decisionState === 'pending')) return false
+      if (filter === 'reports' && m.kind !== 'employee_report') return false
+      if (filter === 'handoff' && !['handoff', 'boss', 'system'].includes(m.kind)) return false
+      if (
+        employeeFilter &&
+        m.seatId !== employeeFilter &&
+        !(Array.isArray(m.targetSeatIds) && m.targetSeatIds.includes(employeeFilter))
+      ) {
+        return false
+      }
+      if (
+        q &&
+        !`${m.content || ''} ${m.authorName || ''} ${m.departmentName || ''} ${(m.targetNames || []).join(' ')}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return false
+      }
+      return true
+    })
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+
+  if (visible.length === 0) {
+    const hint =
+      feed.length === 0
+        ? '会议室暂无动态，点下方 @员工 发起第一条指令，或点击右上角「同步汇报」拉取最新回复。'
+        : '当前筛选条件下暂无匹配动态，可切换为「全部动态」或清空搜索词。'
+    return `<div class="empty-hint meeting-empty">${hint}</div>`
+  }
+
+  const limit = Math.max(MEETING_DEFAULT_LIMIT, Number(ui.meetingVisibleLimit) || MEETING_DEFAULT_LIMIT)
+  const hiddenCount = Math.max(0, visible.length - limit)
+  const shown = hiddenCount > 0 ? visible.slice(-limit) : visible
+
+  const historyBar =
+    hiddenCount > 0 || limit > MEETING_DEFAULT_LIMIT
+      ? `
+        <div class="meeting-history-bar">
+          ${
+            hiddenCount > 0
+              ? `
+                <button type="button" class="pill-btn meeting-history-btn" id="btn-meeting-load-history">
+                  📜 查看历史记录（还有 ${hiddenCount} 条）
+                </button>
+                ${
+                  hiddenCount > MEETING_DEFAULT_LIMIT
+                    ? `<button type="button" class="pill-btn" id="btn-meeting-load-all">查看全部 (${visible.length})</button>`
+                    : ''
+                }
+              `
+              : `<span class="meeting-history-done">已加载全部 ${visible.length} 条历史记录</span>`
+          }
+          ${
+            limit > MEETING_DEFAULT_LIMIT
+              ? `<button type="button" class="pill-btn" id="btn-meeting-collapse-history">仅看最近 ${MEETING_DEFAULT_LIMIT} 条</button>`
+              : ''
+          }
+        </div>
+      `
+      : ''
+
+  return historyBar + shown
+    .map((m) => {
+      if (m.kind === 'handoff' || m.kind === 'system') {
+        const icon = m.kind === 'handoff' ? '🔀' : '🎉'
+        return `
+          <div class="meeting-event-strip" data-meeting-message="${esc(m.id)}">
+            <span class="meeting-event-icon">${icon}</span>
+            <span class="meeting-event-text">${esc(m.content)}</span>
+            <time class="meeting-event-time">${esc(formatMsgTime(m.createdAt))}</time>
+          </div>
+        `
+      }
+
+      if (m.kind === 'boss') {
+        const targets = Array.isArray(m.targetNames) ? m.targetNames : []
+        const atts = Array.isArray(m.attachments) ? m.attachments : []
+        return `
+          <article class="meeting-message boss-message" data-meeting-message="${esc(m.id)}">
+            <div class="meeting-message-head">
+              <span class="seat-avatar" style="background:#b9822c;">老</span>
+              <strong>老板指令</strong>
+              ${targets.map((n) => `<span class="meeting-target-pill">@${esc(n)}</span>`).join('')}
+              ${m.autoHandoff === false ? '<span class="meeting-handoff-flag off">仅汇报老板</span>' : ''}
+              ${m.autoHandoff === true ? '<span class="meeting-handoff-flag on">完工交下一棒</span>' : ''}
+              ${m.projectName ? `<span class="meeting-dept">📁 ${esc(m.projectName)}</span>` : ''}
+              <time>${esc(formatMsgTime(m.createdAt))}</time>
+            </div>
+            ${
+              m.quoteAuthorName
+                ? `<div class="meeting-quote">引用 ${esc(m.quoteAuthorName)}：${esc(m.quotePreview || '')}</div>`
+                : ''
+            }
+            <div class="meeting-message-content md-content">${renderSafeMarkdown(m.content)}</div>
+            ${
+              atts.length > 0
+                ? `<div class="meeting-att-row">${atts.map((a) => `<span class="meeting-att-chip">🖼 ${esc(a.name)}</span>`).join('')}</div>`
+                : ''
+            }
+          </article>
+        `
+      }
+
+      // Employee report card
+      const seatView = seats.find((s) => s.seat.id === m.seatId) ?? null
+      const avatarCol = seatView?.seat.look?.outfitColor || m.authorColor || '#7cb5ec'
+      const nextSeat =
+        seatView && !seatView.seat.locked && seatView.seat.roleId !== 'hr' && seatView.seat.nextSeatId
+          ? seats.find((s) => s.seat.id === seatView.seat.nextSeatId) ?? null
+          : null
+      const forwardCandidates = seats.filter((s) => s.seat.id !== m.seatId)
+      const contentStr = String(m.content || '')
+      const isLong = contentStr.length > 360 || contentStr.split(/\r?\n/).length > 8
+      const isExpanded = expanded.has(m.id)
+      const decMeta = m.decisionState ? DECISION_META[m.decisionState] : null
+
+      return `
+        <article class="meeting-message employee-message${m.unread ? ' is-unread' : ''}" data-meeting-message="${esc(m.id)}">
+          <div class="meeting-message-head">
+            <span class="seat-avatar" style="background:${esc(avatarCol)}">${esc((m.authorName || '员').slice(0, 1))}</span>
+            <strong>${esc(m.authorName)}</strong>
+            ${m.isOfficialBot || seatView?.isOfficialBot ? '<span class="bot-badge">BOT</span>' : ''}
+            ${
+              m.departmentName || m.authorTitle
+                ? `<span class="meeting-dept truncate">${esc([m.departmentName, m.authorTitle].filter(Boolean).join(' · '))}</span>`
+                : ''
+            }
+            ${
+              !compact && (m.modelLabel || seatView?.modelDisplayLabel)
+                ? `<span class="meeting-model-tag truncate">${esc(m.modelLabel || seatView?.modelDisplayLabel)}</span>`
+                : ''
+            }
+            ${decMeta ? `<span class="meeting-decision-badge ${decMeta.cls}">${decMeta.label}</span>` : ''}
+            <time>${esc(formatMsgTime(m.createdAt))}</time>
+            ${m.unread ? '<span class="meeting-unread-dot" title="新汇报"></span>' : ''}
+          </div>
+          <div class="meeting-message-content md-content${isLong && !isExpanded ? ' is-collapsed' : ''}">
+            ${renderSafeMarkdown(contentStr)}
+          </div>
+          ${
+            isLong
+              ? `<button type="button" class="meeting-expand-btn" data-meeting-expand="${esc(m.id)}">${isExpanded ? '收起全文 ▴' : '展开全文 ▾'}</button>`
+              : ''
+          }
+          <div class="meeting-decision-row">
+            ${
+              m.seatId
+                ? `<button type="button" class="pill-btn" data-meeting-reply-msg="${esc(m.id)}">↩ 回复</button>`
+                : ''
+            }
+            ${
+              m.seatId && nextSeat
+                ? `<button type="button" class="pill-btn mint" data-meeting-forward-next="${esc(m.id)}" data-from-seat="${esc(m.seatId)}" data-to-seat="${esc(nextSeat.seat.id)}">➜ 交给 ${esc(nextSeat.seat.name)}</button>`
+                : ''
+            }
+            ${
+              m.seatId && forwardCandidates.length > 0
+                ? `
+                  <select class="meeting-forward-select" data-meeting-forward-select="${esc(m.id)}" data-from-seat="${esc(m.seatId)}" title="将该汇报转交给公司内任意同事继续处理">
+                    <option value="">转发给… ▾</option>
+                    ${forwardCandidates
+                      .map((c) => `<option value="${esc(c.seat.id)}">➜ ${esc(c.seat.name)} (${esc(c.seat.title)})</option>`)
+                      .join('')}
+                  </select>
+                `
+                : ''
+            }
+            ${
+              m.seatId
+                ? `<button type="button" class="pill-btn" data-meeting-reject-msg="${esc(m.id)}">🔄 打回</button>`
+                : ''
+            }
+            ${
+              m.unread
+                ? `<button type="button" class="pill-btn mint" data-meeting-read="${esc(m.id)}">✓ 已读</button>`
+                : ''
+            }
+            ${
+              m.seatId
+                ? `<button type="button" class="pill-btn" data-meeting-open="${esc(m.seatId)}">💬 完整对话</button>`
+                : ''
+            }
+            ${
+              !compact && m.seatId
+                ? `<button type="button" class="pill-btn" data-goto-seat="${esc(m.seatId)}">↗ 原窗口</button>`
+                : ''
+            }
+          </div>
+        </article>
+      `
+    })
+    .join('')
+}
+
+export function renderMeetingDock(snap, ui, compact = false) {
+  const seats = snap.liveSeats ?? []
+  const feed = Array.isArray(snap.state.meetingFeed) ? snap.state.meetingFeed : []
+  const filter = ui.meetingFilter || 'all'
+  const employeeFilter = ui.meetingEmployeeFilter || ''
+  const workingCount = seats.filter((s) => s.liveStatus === 'working').length
+  const unreadCount = snap.meetingUnreadCount || 0
+  const botCount = seats.filter((s) => s.isOfficialBot).length
+  const activeProjName = snap.activeScope.workspaceName
+
+  const { hasAll, seatIds: mentionedIds } = extractMentionedSeatIds(ui.meetingDraft, seats)
+  const mentionedSet = new Set(mentionedIds)
+  const mentionedSeats = seats.filter((ls) => mentionedSet.has(ls.seat.id))
+  const filterOptions = compact
+    ? [
+        ['all', '全部'],
+        ['todo', '待处理'],
+        ['reports', '汇报'],
+        ['handoff', '交接']
+      ]
+    : [
+        ['all', '全部动态'],
+        ['todo', '待我处理'],
+        ['reports', '仅员工汇报'],
+        ['handoff', '交接与决策']
+      ]
+
+  return `
+    <div class="command-dock meeting-dock">
+      ${renderUnifiedSeatPillRow(snap, null, compact)}
+      ${renderOfficialBotSyncBar(snap, ui, compact)}
+
+      <div class="meeting-room-card">
+        <div class="meeting-room-head">
+          <div style="min-width:0;">
+            <div class="meeting-room-title">
+              <span>🏛️ 公司会议室</span>
+              ${!compact ? `<span class="meeting-room-sub">独立作用域：${esc(activeProjName)} · 员工会话与汇报完全隔离</span>` : ''}
+            </div>
+            ${compact ? `<div class="meeting-room-sub">独立作用域：${esc(activeProjName)} · 员工会话与汇报完全隔离</div>` : ''}
+            <div class="meeting-kpis">
+              ${workingCount > 0 ? `<span class="kpi-working">● ${workingCount} 工作中</span>` : ''}
+              <span class="${unreadCount > 0 ? 'kpi-unread' : ''}" id="meeting-kpi-unread">${unreadCount} 待处理</span>
+              <span>${feed.length} 条动态</span>
+              <span>${botCount} 官方 Bots</span>
+            </div>
+          </div>
+          <div class="meeting-actions">
+            <button type="button" class="pill-btn" id="btn-meeting-standup" title="一键向全体业务员工发起站会同步">📢 ${compact ? '站会' : '站会同步'}</button>
+            <button type="button" class="pill-btn" id="btn-meeting-readall" ${unreadCount === 0 ? 'disabled style="opacity:0.45;"' : ''} title="将所有员工汇报标为已读">✓ ${compact ? '已读' : '全部已读'}</button>
+            <button type="button" class="pill-btn" id="btn-meeting-sync" title="同步本项目专属会话的回复">↻ ${compact ? '同步' : '同步汇报'}</button>
+          </div>
+        </div>
+
+        <div class="meeting-filters">
+          <div class="meeting-filter-pills">
+            ${filterOptions
+              .map(
+                ([id, label]) =>
+                  `<button type="button" class="pill-btn${filter === id ? ' active' : ''}" data-meeting-filter="${id}">${label}${id === 'todo' && unreadCount > 0 ? ` (${unreadCount})` : ''}</button>`
+              )
+              .join('')}
+          </div>
+          <div class="meeting-filter-right">
+            <select class="select meeting-employee-filter" id="meeting-employee-filter" title="按员工筛选">
+              <option value="">全部员工</option>
+              ${seats
+                .map(
+                  (s) =>
+                    `<option value="${esc(s.seat.id)}" ${employeeFilter === s.seat.id ? 'selected' : ''}>${esc(s.seat.name)}</option>`
+                )
+                .join('')}
+            </select>
+            ${
+              !compact
+                ? `<input class="input meeting-search" id="meeting-search" value="${esc(ui.meetingSearch || '')}" placeholder="搜索汇报内容…" />`
+                : ''
+            }
+          </div>
+        </div>
+
+        <div id="slot-meeting-working" class="meeting-working-strip">${renderMeetingWorkingMarkup(snap, compact)}</div>
+
+        <div class="meeting-feed-wrap">
+          <div id="slot-meeting-feed" class="meeting-feed">${renderMeetingFeedMarkup(snap, ui, compact)}</div>
+          <button type="button" class="meeting-new-pill" id="btn-meeting-scroll-bottom" style="display:none;">↓ 回到最新</button>
+        </div>
+
+        <div class="meeting-mention-bar" id="meeting-mention-bar">
+          <button type="button" class="mention-chip all-chip${hasAll ? ' active' : ''}" data-meeting-mention="all" title="点选或取消 @全员">@全员</button>
+          ${seats
+            .map((s) => {
+              const isAct = !hasAll && mentionedSet.has(s.seat.id)
+              const dotCol =
+                s.liveStatus === 'working'
+                  ? '#0ea5e9'
+                  : s.liveStatus === 'replied'
+                    ? '#229662'
+                    : '#c6b8a6'
+              return `
+                <button type="button" class="mention-chip${isAct ? ' active' : ''}" data-meeting-mention="${esc(s.seat.id)}" title="点选或取消 @${esc(s.seat.name)}（${esc(s.seat.title)}）">
+                  <span class="status-dot" style="background:${dotCol}"></span>
+                  <span>@${esc(s.seat.name)}</span>
+                </button>
+              `
+            })
+            .join('')}
+        </div>
+
+        ${
+          ui.meetingQuote
+            ? `
+          <div class="meeting-quote-banner">
+            <span class="truncate"><strong>引用 ${esc(ui.meetingQuote.authorName)}</strong>：${esc(String(ui.meetingQuote.content || '').replace(/\s+/g, ' ').slice(0, 140))}</span>
+            <button type="button" class="chip-x" id="btn-meeting-clear-quote" title="取消引用">×</button>
+          </div>
+        `
+            : ''
+        }
+
+        <div class="composer-box meeting-composer" data-composer-box="meeting">
+          <div class="composer-suggest-anchor" id="suggest-anchor-meeting"></div>
+          <div class="composer-attachments" id="att-tray-meeting">${renderComposerAttachmentsMarkup(ui.meetingAttachments, 'meeting')}</div>
+          <input type="file" id="file-picker-meeting" accept="image/*" multiple style="display:none" />
+          <textarea
+            class="composer-textarea"
+            id="meeting-input"
+            rows="2"
+            placeholder="${compact ? '点上方 @员工 派活，支持 / 指令、贴图与语音…' : '在会议室点名派活：点上方 @员工 或输入 @全员 / @同事，支持引用文件、/standup、Ctrl+V 贴图与语音输入…'}"
+          >${esc(ui.meetingDraft || '')}</textarea>
+          ${renderSameProjectBusyHint(snap, mentionedIds)}
+          <div class="composer-toolbar">
+            <div class="composer-tools-left">
+              <button type="button" class="composer-icon-btn" data-trigger-char="@" data-trigger-target="meeting" title="点名员工或引用项目文件 (@)">@</button>
+              <button type="button" class="composer-icon-btn" data-trigger-char="/" data-trigger-target="meeting" title="技能与会议快捷指令 (/)">/</button>
+              <button type="button" class="composer-icon-btn" data-attach-trigger="meeting" title="添加或 Ctrl+V 粘贴截图">${IMAGE_ATTACH_SVG}</button>
+              <span class="composer-chip" title="当前项目工作区">📁 ${esc(activeProjName)}</span>
+              <span class="composer-dispatch-options">
+                <button
+                  type="button"
+                  class="composer-chip${ui.meetingNewSession ? ' active' : ''}"
+                  id="btn-meeting-new"
+                  title="开启后本次会议派活将新建干净对话"
+                >${ui.meetingNewSession ? '✓ 新开会话' : '＋ 新会话'}</button>
+                <span id="meeting-handoff-wrap">${renderHandoffToggleMarkup('btn-meeting-handoff', mentionedSeats, seats, ui.meetingHandoffOverride, compact)}</span>
+              </span>
+            </div>
+            <div class="composer-tools-right">
+              <span class="meeting-target-hint" id="meeting-target-hint">${mentionedIds.length > 0 ? `将发给 ${mentionedIds.length} 人` : '请点选 @员工'}</span>
+              <span class="composer-voice-wrap" id="voice-wrap-meeting">${renderVoiceControlMarkup(ui.voice, 'meeting')}</span>
+              <button type="button" class="composer-send-btn" id="btn-meeting-send" title="发送会议室指令（Enter）">↑</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `
+}
+
 export function renderCommandDock(snap, selected, ui, compact = false) {
-  const seats = snap.liveSeats
-  const sel = selected ?? seats[0]
+  const sel = selected ?? null
+  if (!sel) return renderMeetingDock(snap, ui, compact)
   const isHrSelected = Boolean(sel && (sel.seat.locked || sel.seat.roleId === 'hr'))
   const ruleCount = sel?.activeRuleCount || 0
   const skillCount = sel?.installedSkills?.length || 0
-  const activeProjName =
-    snap.projects.find((p) => p.id === (sel?.seat.projectId || snap.state.activeProjectId))?.name ||
-    snap.activeWorkspaceName ||
-    '当前项目'
+  const activeProjName = snap.activeScope.workspaceName
   const modelPillText = sel?.modelDisplayLabel || sel?.seat.model || sel?.seat.agent || '默认模型'
 
   return `
     <div class="command-dock">
-      <div class="seat-pill-row">
-        ${seats
-          .map((ls) => {
-            const isSel = sel && ls.seat.id === sel.seat.id
-            const isHr = Boolean(ls.seat.locked || ls.seat.roleId === 'hr')
-            const dotCol =
-              ls.liveStatus === 'replied'
-                ? '#229662'
-                : ls.liveStatus === 'working'
-                  ? '#0ea5e9'
-                  : ls.liveStatus === 'approval'
-                    ? '#d98824'
-                    : isHr
-                      ? '#229662'
-                      : '#b5a898'
-            return `
-              <button
-                type="button"
-                class="seat-pill${isSel ? ' selected' : ''}${ls.liveStatus === 'replied' ? ' replied' : ''}${ls.liveStatus === 'working' ? ' working' : ''}"
-                data-select-seat="${esc(ls.seat.id)}"
-              >
-                <span class="seat-avatar" style="background:${esc(ls.seat.look.outfitColor || '#7cb5ec')}">${esc(ls.seat.name.slice(0, 1))}</span>
-                <span>${esc(ls.seat.name)}</span>
-                ${ls.isOfficialBot ? '<span class="bot-badge">BOT</span>' : ''}
-                <span class="seat-live-indicator">
-                  ${
-                    ls.liveStatus === 'working'
-                      ? '<span class="spin-ring" style="width:10px;height:10px;border-width:1.6px;"></span>'
-                      : `<span class="status-dot" style="background:${dotCol}"></span>`
-                  }
-                </span>
-              </button>
-            `
-          })
-          .join('')}
-        <button type="button" class="seat-pill-bot" id="btn-empty-hire">＋ 添加员工</button>
-        ${
-          !compact
-            ? snap.unassignedBots
-                .map(
-                  (b) =>
-                    `<button type="button" class="seat-pill-bot" data-assign-bot="${esc(b.id)}" title="拉入左侧官方 Bot 到 2.5D 办公室">＋ Bot:${esc(b.name)}</button>`
-                )
-                .join('')
-            : ''
-        }
-      </div>
-
+      ${renderUnifiedSeatPillRow(snap, sel, compact)}
       ${renderOfficialBotSyncBar(snap, ui, compact)}
 
       <div id="slot-dock-live" style="display:flex;flex-direction:column;gap:7px;">${renderDockLiveFeedback(snap, sel, compact)}</div>
@@ -642,7 +1125,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
               <span class="composer-voice-wrap" id="voice-wrap-hr">${renderVoiceControlMarkup(ui.voice, 'hr')}</span>
               ${
                 !compact
-                  ? `<button type="button" class="icon-btn" style="width:28px;height:28px;" id="btn-dock-goto" title="前往安人事对话详情">↗</button>`
+                  ? '<button type="button" class="icon-btn" style="width:28px;height:28px;" id="btn-dock-goto" title="前往安人事对话详情">↗</button>'
                   : ''
               }
               <button type="button" class="composer-send-btn" id="btn-dock-hr-send" title="交给安人事自由执行（留在房间内）">↑</button>
@@ -661,6 +1144,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
             rows="2"
             placeholder="给「${esc(sel.seat.name)} · ${esc(sel.seat.title)}」派活… 输入 @ 引用文件、/ 唤起技能、Ctrl+V 粘贴图片或语音输入"
           >${esc(ui.taskDraft)}</textarea>
+          ${renderSameProjectBusyHint(snap, [sel.seat.id])}
           <div class="composer-toolbar">
             <div class="composer-tools-left">
               <button type="button" class="composer-icon-btn" data-trigger-char="@" data-trigger-target="dock" title="引用项目文件或同事 (@)">@</button>
@@ -670,15 +1154,18 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
               <button type="button" class="composer-chip" id="btn-open-memory" title="查看或编辑该员工的长期记忆 MEMORY.md">🧠 记忆${sel?.memoryJournalCount ? ` (${sel.memoryJournalCount})` : ''}</button>
               ${
                 !compact
-                  ? `<button type="button" class="composer-chip" id="btn-open-rules" title="找安人事给 ta 装技能或定规则">✨ ${skillCount} 技能 · ${ruleCount} 规则</button>`
-                  : `<button type="button" class="composer-chip" id="btn-open-rules">技能/规则</button>`
+                  ? `<button type="button" class="composer-chip" id="btn-open-rules" title="找安人事给 TA 装技能或定规则">✦ ${skillCount} 技能 · ${ruleCount} 规则</button>`
+                  : '<button type="button" class="composer-chip" id="btn-open-rules">技能/规则</button>'
               }
-              <button
-                type="button"
-                class="composer-chip${ui.newSessionMode ? ' active' : ''}"
-                id="btn-toggle-new-session"
-                title="开启后下次派活将新建干净对话，不续接旧上下文"
-              >${ui.newSessionMode ? '✓ 新开会话' : '＋ 新会话'}</button>
+              <span class="composer-dispatch-options">
+                <button
+                  type="button"
+                  class="composer-chip${ui.newSessionMode ? ' active' : ''}"
+                  id="btn-toggle-new-session"
+                  title="开启后下次派活将新建干净对话，不续接旧上下文"
+                >${ui.newSessionMode ? '✓ 新开会话' : '＋ 新会话'}</button>
+                <span id="dock-handoff-wrap">${renderHandoffToggleMarkup('btn-dock-handoff', [sel], snap.liveSeats, ui.dockHandoffOverride, compact)}</span>
+              </span>
             </div>
             <div class="composer-tools-right">
               <div class="composer-model-wrap">
@@ -692,8 +1179,8 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
               <span class="composer-voice-wrap" id="voice-wrap-dock">${renderVoiceControlMarkup(ui.voice, 'dock')}</span>
               ${
                 compact
-                  ? `<button type="button" class="icon-btn" style="width:28px;height:28px;" id="btn-open-settings" title="更多设置">⚙</button>`
-                  : `<button type="button" class="icon-btn" style="width:28px;height:28px;" id="btn-dock-goto" title="前往原对话窗口">↗</button>`
+                  ? '<button type="button" class="icon-btn" style="width:28px;height:28px;" id="btn-open-settings" title="更多设置">⚙</button>'
+                  : '<button type="button" class="icon-btn" style="width:28px;height:28px;" id="btn-dock-goto" title="前往原对话窗口">↗</button>'
               }
               <button type="button" class="composer-send-btn" id="btn-send-task" title="发送（留在房间内，不跳转窗口）">↑</button>
             </div>
@@ -705,10 +1192,10 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
   `
 }
 
-/** Minimalist, zero-clutter bottom dual console: Left = Living Cubicles & Desks, Right = Employee Routing/Project/Role/Model */
+/** Minimalist bottom dual console: Left = Living Cubicles & Desks, Right = Team Overview (in Meeting Hall) or Employee Console */
 export function renderBottomWorkspace(snap, selected, ui) {
   const depts = [...snap.state.departments].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-  const sel = selected ?? snap.liveSeats[0] ?? null
+  const sel = selected ?? null
   const otherSeats = sel
     ? snap.liveSeats.filter(
         (s) => s.seat.id !== sel.seat.id && !s.seat.locked && s.seat.roleId !== 'hr'
@@ -716,10 +1203,7 @@ export function renderBottomWorkspace(snap, selected, ui) {
     : []
   const nextSeat =
     sel?.seat.nextSeatId ? snap.liveSeats.find((s) => s.seat.id === sel.seat.nextSeatId) ?? null : null
-  const globalProjName =
-    snap.projects.find((p) => p.id === snap.state.activeProjectId)?.name ||
-    snap.activeWorkspaceName ||
-    '顶部项目'
+  const globalProjName = snap.activeScope.workspaceName
 
   const leftCubiclesHtml = `
     <div class="surface-card" style="padding:13px 14px;gap:10px;">
@@ -734,7 +1218,7 @@ export function renderBottomWorkspace(snap, selected, ui) {
         ui.addingDeptInline
           ? `
         <div class="inline-add-row">
-          <input class="input" id="inline-new-dept" value="${esc(ui.newDeptName)}" placeholder="输入隔间名…" />
+          <input class="input" id="inline-new-dept" value="${esc(ui.newDeptName)}" placeholder="输入隔间名称…" />
           <button type="button" class="pill-btn primary" id="btn-inline-add-dept">创建</button>
         </div>
       `
@@ -831,7 +1315,57 @@ export function renderBottomWorkspace(snap, selected, ui) {
   `
 
   if (!sel) {
-    return `<div class="bottom-workspace">${leftCubiclesHtml}<div class="surface-card"><div class="empty-hint">先在左侧新建隔间，再点击「＋ 添加员工」创建你的自定义岗位</div></div></div>`
+    const working = snap.liveSeats.filter((s) => s.liveStatus === 'working').length
+    const unread = snap.meetingUnreadCount || 0
+    const rows = snap.liveSeats
+      .map((ls) => {
+        const nextName = ls.seat.nextSeatId
+          ? snap.liveSeats.find((x) => x.seat.id === ls.seat.nextSeatId)?.seat.name
+          : null
+        const dotCol =
+          ls.liveStatus === 'working'
+            ? '#0ea5e9'
+            : ls.liveStatus === 'replied'
+              ? '#229662'
+              : ls.liveStatus === 'approval'
+                ? '#d98824'
+                : '#b5a898'
+        return `
+          <button type="button" class="team-overview-row" data-select-seat="${esc(ls.seat.id)}">
+            <span class="seat-avatar" style="background:${esc(ls.seat.look.outfitColor || '#7cb5ec')}">${esc(ls.seat.name.slice(0, 1))}</span>
+            <span class="team-overview-main">
+              <span style="display:flex;align-items:center;gap:5px;">
+                <strong>${esc(ls.seat.name)}</strong>
+                ${ls.isOfficialBot ? '<span class="bot-badge">BOT</span>' : ''}
+                ${nextName ? `<span class="team-route-mini">→ ${esc(nextName)}</span>` : ''}
+              </span>
+              <small>${esc(ls.department.name)} · ${esc(ls.seat.title)} · ${ls.installedSkills.length} 技能 · ${ls.activeRuleCount} 规则</small>
+            </span>
+            <span class="team-overview-status">
+              <span class="status-dot" style="background:${dotCol}"></span>
+              <span>${esc(ls.liveBubbleText)}</span>
+            </span>
+          </button>
+        `
+      })
+      .join('')
+    return `
+      <div class="bottom-workspace">
+        ${leftCubiclesHtml}
+        <div class="surface-card team-overview-card" style="padding:13px 14px;gap:10px;">
+          <div class="card-title">
+            <span>团队状态总览</span>
+            <span class="gh-badge">点员工进入单人设置</span>
+          </div>
+          <div class="team-overview-kpis">
+            <div><strong>${snap.liveSeats.length}</strong><span>在岗员工</span></div>
+            <div><strong>${working}</strong><span>工作中</span></div>
+            <div><strong>${unread}</strong><span>待处理汇报</span></div>
+          </div>
+          <div class="team-overview-list">${rows || '<div class="empty-hint">暂无员工</div>'}</div>
+        </div>
+      </div>
+    `
   }
 
   const { seat, installedSkills } = sel
@@ -853,7 +1387,7 @@ export function renderBottomWorkspace(snap, selected, ui) {
           ${
             sel.isOfficialBot
               ? `<span class="bot-badge">✓ 左侧官方 Bot · ${esc(seat.botName || seat.name)}</span>`
-              : `<span class="bot-badge pending">待转官方 Bot</span>`
+              : '<span class="bot-badge pending">待转官方 Bot</span>'
           }
         </div>
         <div style="display:flex;gap:5px;align-items:center;">
@@ -915,7 +1449,7 @@ export function renderBottomWorkspace(snap, selected, ui) {
                         `<option value="${esc(m.id)}" ${m.id === activeModel?.id ? 'selected' : ''}>${esc(m.label)}</option>`
                     )
                     .join('')
-                : `<option value="">默认</option>`
+                : '<option value="">默认</option>'
             }
           </select>
         </div>
@@ -930,14 +1464,14 @@ export function renderBottomWorkspace(snap, selected, ui) {
                         `<option value="${esc(e.value)}" ${e.value === (seat.effort || activeModel?.defaultEffort) ? 'selected' : ''}>${esc(e.label)}</option>`
                     )
                     .join('')
-                : `<option value="">标准</option>`
+                : '<option value="">标准</option>'
             }
           </select>
         </div>
       </div>
 
       <div style="display:flex;gap:7px;flex-wrap:wrap;">
-        <button type="button" class="pill-btn primary" id="con-goto-hr">去给员工装 GitHub 技能 →</button>
+        <button type="button" class="pill-btn primary" id="con-goto-hr">去给员工淘 GitHub 技能 →</button>
         <button type="button" class="pill-btn" id="btn-empty-hire-right">＋ 添加业务员工</button>
       </div>
     </div>
@@ -958,8 +1492,13 @@ export function renderBottomWorkspace(snap, selected, ui) {
           />
           ${
             sel.isOfficialBot
-              ? `<span class="bot-badge" title="已接入左侧 Orca 官方 Bot（含原生长期记忆）">✓ 官方 Bot</span>`
-              : `<span class="bot-badge pending">待转 Bot</span>`
+              ? '<span class="bot-badge" title="已接入左侧 Orca 官方 Bot（含原生长期记忆）">✓ 官方 Bot</span>'
+              : '<span class="bot-badge pending">待转 Bot</span>'
+          }
+          ${
+            sel.scopedSessionShortId
+              ? `<span class="session-tag" title="本项目独立会话：${esc(sel.scopedSessionId || '')}">#${esc(sel.scopedSessionShortId)}</span>`
+              : ''
           }
         </div>
         <div style="display:flex;gap:5px;align-items:center;">
@@ -1032,16 +1571,7 @@ export function renderBottomWorkspace(snap, selected, ui) {
 
       <div class="compact-grid-4">
         <div class="field-group">
-          <div class="field-label">项目</div>
-          <select class="select" id="con-project">
-            <option value="" ${!seat.projectId ? 'selected' : ''}>跟随(${esc(globalProjName)})</option>
-            ${snap.projects
-              .map(
-                (p) =>
-                  `<option value="${esc(p.id)}" ${seat.projectId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`
-              )
-              .join('')}
-          </select>
+          <div class="scope-readonly">🔒 跟随当前隔离项目：${esc(globalProjName)}</div>
         </div>
         <div class="field-group">
           <div class="field-label">引擎</div>
@@ -1065,7 +1595,7 @@ export function renderBottomWorkspace(snap, selected, ui) {
                         `<option value="${esc(m.id)}" ${m.id === activeModel?.id ? 'selected' : ''}>${esc(m.label)}</option>`
                     )
                     .join('')
-                : `<option value="">默认</option>`
+                : '<option value="">默认</option>'
             }
           </select>
         </div>
@@ -1080,7 +1610,7 @@ export function renderBottomWorkspace(snap, selected, ui) {
                         `<option value="${esc(e.value)}" ${e.value === (seat.effort || activeModel?.defaultEffort) ? 'selected' : ''}>${esc(e.label)}</option>`
                     )
                     .join('')
-                : `<option value="">标准</option>`
+                : '<option value="">标准</option>'
             }
           </select>
         </div>
@@ -1113,7 +1643,7 @@ export function renderBottomWorkspace(snap, selected, ui) {
   return `<div class="bottom-workspace">${leftCubiclesHtml}${rightConsoleHtml}</div>`
 }
 
-/** Compact routing strip for the 420px Sidebar so handoff is visible there too */
+/** Compact routing strip for the 420px Sidebar when viewing an individual employee */
 export function renderSidebarQuickRouting(snap, selected) {
   if (!selected || selected.seat.locked || selected.seat.roleId === 'hr') return ''
   const { seat } = selected
@@ -1146,7 +1676,7 @@ export function renderSidebarQuickRouting(snap, selected) {
         </select>
         ${
           nextSeat
-            ? `<button type="button" class="pill-btn mint" id="con-handoff-now">交接 →</button>`
+            ? '<button type="button" class="pill-btn mint" id="con-handoff-now">交接 →</button>'
             : ''
         }
       </div>
@@ -1171,7 +1701,7 @@ export function renderEmptyDeskMenu(snap, menu) {
       <button type="button" class="desk-micro-btn" id="micro-hire">＋ 招人入座</button>
       ${
         snap.liveSeats.length > 0
-          ? `<button type="button" class="desk-micro-btn" id="micro-toggle-move">⇄ 调人过来</button>`
+          ? '<button type="button" class="desk-micro-btn" id="micro-toggle-move">⇄ 调人过来</button>'
           : ''
       }
       ${
@@ -1179,6 +1709,7 @@ export function renderEmptyDeskMenu(snap, menu) {
           ? `
         <div class="desk-micro-sub">
           ${snap.liveSeats
+            .filter((ls) => !ls.seat.locked)
             .map(
               (ls) =>
                 `<button type="button" class="desk-micro-btn" data-micro-move-seat="${esc(ls.seat.id)}">· ${esc(ls.seat.name)}</button>`
@@ -1199,7 +1730,8 @@ export function renderMemoryModal(snap, ui) {
   const data = ui.memoryData
   const ls = snap.liveSeats.find((s) => s.seat.id === (data?.seatId || ui.selectedSeatId))
   if (!ls) return ''
-  const journals = data?.journalFiles ?? []
+  const project = ui.memoryTab === 'project'
+  const journals = project ? [] : data?.journalFiles ?? []
   return `
     <div class="modal-backdrop" id="modal-backdrop">
       <div class="modal-card" style="max-width:680px;">
@@ -1208,7 +1740,7 @@ export function renderMemoryModal(snap, ui) {
             <span class="seat-avatar" style="width:30px;height:30px;font-size:13px;background:${esc(ls.seat.look.outfitColor || '#7cb5ec')}">${esc(ls.seat.name.slice(0, 1))}</span>
             <div>
               <div class="modal-title" style="display:flex;align-items:center;gap:7px;">
-                <span>${esc(ls.seat.name)} · 长期记忆 (MEMORY.md)</span>
+                <span>${esc(ls.seat.name)} · 长期记忆</span>
                 ${
                   ls.isOfficialBot
                     ? '<span class="bot-badge">✓ 左侧官方 Bot 原生记忆</span>'
@@ -1230,16 +1762,33 @@ export function renderMemoryModal(snap, ui) {
         <div class="modal-body">
           ${
             ui.memoryLoading
-              ? '<div class="empty-hint">正在读取 MEMORY.md 与记忆日志…</div>'
+              ? '<div class="empty-hint">正在读取本项目和员工通用记忆…</div>'
               : `
+            <div class="memory-tabs">
+              <button type="button" data-memory-tab="project" aria-pressed="${project}">📁 本项目专属记忆 (${esc(snap.activeScope.workspaceName)})</button>
+              <button type="button" data-memory-tab="global" aria-pressed="${!project}">🌐 员工通用记忆 (MEMORY.md)</button>
+            </div>
             <div class="field-group">
-              <div class="field-label">长期记忆主档案（MEMORY.md · 跨会话自动保留）</div>
+              <div class="memory-scope-note${project ? '' : ' shared'}">${project
+                ? '仅在当前项目生效。其他项目的派活不会引用这份记忆。'
+                : '跨项目共享，仅建议记录通用工作规范与个人偏好，切勿写入单一项目业务细节。'}</div>
+              ${
+                !project && (data?.suspectedGlobalLeakLines?.length ?? 0) > 0
+                  ? `
+                <div class="memory-leak-bar">
+                  <span>检测到 ${data.suspectedGlobalLeakLines.length} 条疑似属于「${esc(snap.activeScope.workspaceName)}」的记录留在通用记忆中</span>
+                  <button type="button" class="pill-btn mint" id="btn-move-memory-leaks">一键移入本项目记忆</button>
+                </div>
+              `
+                  : ''
+              }
+              <div class="memory-file-path">${esc(project ? data?.projectMemoryPath || '' : (data?.homeDir || '') + '/MEMORY.md')}</div>
               <textarea
                 class="textarea"
                 id="memory-editor-ta"
                 style="min-height:220px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;"
-                placeholder="记录老板偏好、项目关键架构决策、历史经验…"
-              >${esc(ui.memoryDraft)}</textarea>
+                placeholder="${project ? '记录本项目的架构决策和交付经验…' : '记录通用工作规范与个人偏好…'}"
+              >${esc(project ? ui.memoryProjectDraft : ui.memoryDraft)}</textarea>
             </div>
             ${
               journals.length > 0
@@ -1267,11 +1816,11 @@ export function renderMemoryModal(snap, ui) {
         </div>
         <div class="modal-foot" style="justify-content:space-between;">
           <span style="font-size:11.5px;color:var(--muted);">
-            ${ls.isOfficialBot ? '官方 Bot 每次对话都会自动读取并更新此记忆档案' : '转为左侧官方 Bot 后将由 Orca 原生记忆系统自动维护与更新'}
+            ${project ? '仅保存当前项目的记忆' : '将更新所有项目共享的员工记忆'}
           </span>
           <div style="display:flex;gap:7px;">
             <button type="button" class="pill-btn" id="btn-close-modal-foot">取消</button>
-            <button type="button" class="pill-btn primary" id="btn-save-memory">保存记忆</button>
+            <button type="button" class="pill-btn primary" id="btn-save-memory" ${!data || ui.memoryLoading ? 'disabled' : ''}>保存记忆</button>
           </div>
         </div>
       </div>
@@ -1286,10 +1835,7 @@ export function renderAnswerModal(snap, seatId, ui) {
     !ls.seat.locked && ls.seat.roleId !== 'hr' && ls.seat.nextSeatId
       ? snap.liveSeats.find((s) => s.seat.id === ls.seat.nextSeatId) ?? null
       : null
-  const activeProjName =
-    snap.projects.find((p) => p.id === (ls.seat.projectId || snap.state.activeProjectId))?.name ||
-    snap.activeWorkspaceName ||
-    '当前工作区'
+  const activeProjName = snap.activeScope.workspaceName
   const turns = Array.isArray(ui.answerTurns) && ui.answerTurns.length > 0 ? ui.answerTurns : null
   const bodyText = ui.answerLoading
     ? ''
@@ -1303,7 +1849,7 @@ export function renderAnswerModal(snap, seatId, ui) {
             <span class="seat-avatar" style="width:32px;height:32px;font-size:13px;background:${esc(ls.seat.look.outfitColor || '#7cb5ec')}">${esc(ls.seat.name.slice(0, 1))}</span>
             <div>
               <div class="modal-title">${esc(ls.seat.name)} · ${esc(ls.seat.title)}</div>
-              <div class="modal-sub">${esc(ls.department.name)} · ${esc(activeProjName)} · ✦ ${esc(ls.modelDisplayLabel)}</div>
+              <div class="modal-sub">${esc(ls.department.name)} · ${esc(activeProjName)} · ✦ ${esc(ls.modelDisplayLabel)}${ls.scopedSessionShortId ? ` · #${esc(ls.scopedSessionShortId)}` : ''}</div>
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
@@ -1345,7 +1891,7 @@ export function renderAnswerModal(snap, seatId, ui) {
               id="answer-followup-input"
               rows="2"
               style="min-height:40px;"
-              placeholder="在局内继续追问 ${esc(ls.seat.name)}… 支持 @文件、/技能、粘贴图片或语音输入"
+              placeholder="在局内继续追问「${esc(ls.seat.name)}」… 支持 @文件、/技能、粘贴图片或语音输入"
             >${esc(ui.followupDraft)}</textarea>
             <div class="composer-toolbar">
               <div class="composer-tools-left">
@@ -1387,7 +1933,7 @@ export function renderRulesModal(snap, seatId, ui) {
             <button type="button" class="icon-btn" id="btn-close-modal">×</button>
           </div>
           <div class="modal-body">
-            <div class="empty-hint">请先添加至少一位业务员工，再让安人事去 GitHub 帮 ta 安装专业 Skills 或制定规则。</div>
+            <div class="empty-hint">请先添加至少一位业务员工，再让安人事去 GitHub 给 TA 安装专业 Skills 或制定规则。</div>
           </div>
         </div>
       </div>
@@ -1420,15 +1966,21 @@ export function renderRulesModal(snap, seatId, ui) {
         </div>
         <div class="modal-body">
           <div class="field-group">
-            <div class="field-label">一句话委派安人事（支持找 GitHub 技能或定岗位规则）</div>
+            <div class="field-label">一句话委派安人事（支持淘 GitHub 技能或定岗位规则）</div>
             <textarea
               class="textarea"
               id="rule-instruction-input"
-              placeholder="例如：去 GitHub 给「${esc(target.seat.name)}」找一个专业 PRD 评审 / 竞品分析 skill 并安装；或加一条必须遵守的工作规则…"
+              placeholder="例如：去 GitHub 给「${esc(target.seat.name)}」找一个专业的 PRD 评审 / 竞品分析 skill 并安装；或加一条必须遵守的工作规则…"
             >${esc(ui.ruleDraft)}</textarea>
-            <div style="display:flex;justify-content:flex-end;gap:7px;flex-wrap:wrap;">
-              <button type="button" class="pill-btn" id="btn-install-rule">⚡ 存为规则</button>
-              <button type="button" class="pill-btn primary" id="btn-steward-hunt">🌐 派安人事上网淘技能并安装 →</button>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:7px;flex-wrap:wrap;">
+              <div class="rule-scope-seg" title="选择规则生效范围">
+                <button type="button" class="rule-scope-opt${(ui.ruleScopeDraft || 'project') === 'project' ? ' active' : ''}" data-rule-scope="project">📁 仅本项目 (${esc(snap.activeScope.workspaceName)})</button>
+                <button type="button" class="rule-scope-opt${ui.ruleScopeDraft === 'global' ? ' active' : ''}" data-rule-scope="global">🌐 全公司通用</button>
+              </div>
+              <div style="display:flex;gap:7px;flex-wrap:wrap;">
+                <button type="button" class="pill-btn" id="btn-install-rule">⚡ 存为规则</button>
+                <button type="button" class="pill-btn primary" id="btn-steward-hunt">🌐 派安人事上网淘技能并安装 →</button>
+              </div>
             </div>
           </div>
 
@@ -1503,14 +2055,26 @@ export function renderRulesModal(snap, seatId, ui) {
               rules.length === 0
                 ? '<div class="empty-hint" style="padding:10px 4px;">暂未配置规则</div>'
                 : rules
-                    .map(
-                      (r) => `
+                    .map((r) => {
+                      const isProj = r.ruleScope === 'project'
+                      return `
                 <div class="rule-item${r.enabled ? '' : ' paused'}">
                   <div style="min-width:0;flex:1;">
-                    <div class="rule-title">${esc(r.title)}</div>
+                    <div class="rule-title">
+                      <span class="rule-scope-tag ${isProj ? 'project' : 'global'}">${isProj ? '项目' : '通用'}</span>
+                      <span>${esc(r.title)}</span>
+                    </div>
                     <div class="rule-desc">${esc(r.content)}</div>
                   </div>
                   <div class="rule-actions">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      style="width:26px;height:26px;font-size:12px;"
+                      data-move-rule-scope="${esc(r.id)}"
+                      data-target-scope="${isProj ? 'global' : 'project'}"
+                      title="${isProj ? '转为全公司通用规则' : `转为仅「${esc(snap.activeScope.workspaceName)}」项目规则`}"
+                    >⇄</button>
                     <button
                       type="button"
                       class="rule-switch${r.enabled ? ' on' : ''}"
@@ -1527,7 +2091,7 @@ export function renderRulesModal(snap, seatId, ui) {
                   </div>
                 </div>
               `
-                    )
+                    })
                     .join('')
             }
           </div>
@@ -1598,16 +2162,7 @@ export function renderSettingsDrawer(snap, selected) {
               </select>
             </div>
             <div class="field-group">
-              <div class="field-label">项目</div>
-              <select class="select" id="drw-project">
-                <option value="" ${!seat.projectId ? 'selected' : ''}>跟随顶部</option>
-                ${snap.projects
-                  .map(
-                    (p) =>
-                      `<option value="${esc(p.id)}" ${seat.projectId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`
-                  )
-                  .join('')}
-              </select>
+              <div class="scope-readonly">🔒 跟随当前隔离项目：${esc(snap.activeScope.workspaceName)}</div>
             </div>
           </div>
 
@@ -1728,7 +2283,7 @@ export function renderCubiclesDrawer(snap, ui) {
                     />
                     <div class="stepper" title="增减工位数">
                       <button type="button" data-dept-cap-delta="${esc(dept.id)}" data-delta="-1" ${cap <= Math.max(1, seatsInDept.length) ? 'disabled style="opacity:0.35"' : ''}>－</button>
-                      <span>${cap}位</span>
+                      <span>${cap}座</span>
                       <button type="button" data-dept-cap-delta="${esc(dept.id)}" data-delta="1" ${cap >= 6 ? 'disabled style="opacity:0.35"' : ''}>＋</button>
                     </div>
                     <button type="button" class="chip-x" title="删除整个隔间" data-dept-delete="${esc(dept.id)}">×</button>
@@ -1807,7 +2362,7 @@ export function renderWorkflowPage(snap, ui) {
             <span>执行顺序（由你自行添加）</span>
             ${
               seats.some((s) => Boolean(s.seat.nextSeatId))
-                ? `<button type="button" class="pill-btn" style="padding:2px 8px;font-size:11px;" id="btn-wf-fill-routes">按当前连线填入</button>`
+                ? '<button type="button" class="pill-btn" style="padding:2px 8px;font-size:11px;" id="btn-wf-fill-routes">按当前连线填充</button>'
                 : ''
             }
           </div>
@@ -1923,9 +2478,21 @@ export function renderHrPage(snap, ui) {
         <div class="field-group">
           <div class="field-label">直接向安人事下达指令（不限任务类型）</div>
           <textarea class="textarea" id="hr-rule-input" placeholder="例如：帮我招一个资深程序员放到研发部，把前后端与架构技能包都装好；或把产品和设计串联成自动交接工作流…">${esc(ui.ruleDraft)}</textarea>
-          <div style="display:flex;justify-content:flex-end;gap:7px;flex-wrap:wrap;">
-            ${targetSeat ? `<button type="button" class="pill-btn" id="btn-hr-install-rule">⚡ 存为「${esc(targetSeat.seat.name)}」规则</button>` : ''}
-            <button type="button" class="pill-btn primary" id="btn-hr-steward-hunt">✦ 交给安人事执行 →</button>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:7px;flex-wrap:wrap;">
+            ${
+              targetSeat
+                ? `
+              <div class="rule-scope-seg" title="选择快速保存规则的生效范围">
+                <button type="button" class="rule-scope-opt${(ui.ruleScopeDraft || 'project') === 'project' ? ' active' : ''}" data-rule-scope="project">📁 仅本项目 (${esc(snap.activeScope.workspaceName)})</button>
+                <button type="button" class="rule-scope-opt${ui.ruleScopeDraft === 'global' ? ' active' : ''}" data-rule-scope="global">🌐 全公司通用</button>
+              </div>
+            `
+                : '<span></span>'
+            }
+            <div style="display:flex;gap:7px;flex-wrap:wrap;">
+              ${targetSeat ? `<button type="button" class="pill-btn" id="btn-hr-install-rule">⚡ 存为「${esc(targetSeat.seat.name)}」规则</button>` : ''}
+              <button type="button" class="pill-btn primary" id="btn-hr-steward-hunt">✦ 交给安人事执行 →</button>
+            </div>
           </div>
         </div>
         ${
@@ -1949,7 +2516,7 @@ export function renderHrPage(snap, ui) {
             <div class="skill-chips">
               ${
                 targetSeat.installedSkills.length === 0
-                  ? `<span style="font-size:11.5px;color:var(--muted);">暂无技能 · 可在上方派安人事去 GitHub 淘，或直接搜索安装</span>`
+                  ? '<span style="font-size:11.5px;color:var(--muted);">暂无技能 · 可在上方派安人事去 GitHub 淘，或直接搜索安装</span>'
                   : targetSeat.installedSkills
                       .map(
                         (slug) =>
@@ -2010,14 +2577,26 @@ export function renderHrPage(snap, ui) {
             <div class="field-group">
               <div class="field-label">「${esc(targetSeat.seat.name)}」岗位规则（已启用 ${targetRules.filter((r) => r.enabled).length} / 共 ${targetRules.length}）</div>
               ${targetRules
-                .map(
-                  (r) => `
+                .map((r) => {
+                  const isProj = r.ruleScope === 'project'
+                  return `
                   <div class="rule-item${r.enabled ? '' : ' paused'}">
                     <div style="min-width:0;flex:1;">
-                      <div class="rule-title">${esc(r.title)}</div>
+                      <div class="rule-title">
+                        <span class="rule-scope-tag ${isProj ? 'project' : 'global'}">${isProj ? '项目' : '通用'}</span>
+                        <span>${esc(r.title)}</span>
+                      </div>
                       <div class="rule-desc">${esc(r.content)}</div>
                     </div>
                     <div class="rule-actions">
+                      <button
+                        type="button"
+                        class="icon-btn"
+                        style="width:24px;height:24px;font-size:11.5px;"
+                        data-hr-move-rule="${esc(r.id)}"
+                        data-target-scope="${isProj ? 'global' : 'project'}"
+                        title="${isProj ? '转为全公司通用规则' : `转为仅「${esc(snap.activeScope.workspaceName)}」项目规则`}"
+                      >⇄</button>
                       <button
                         type="button"
                         class="rule-switch${r.enabled ? ' on' : ''}"
@@ -2034,7 +2613,7 @@ export function renderHrPage(snap, ui) {
                     </div>
                   </div>
                 `
-                )
+                })
                 .join('')}
             </div>
           `

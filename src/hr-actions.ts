@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type {
   CompanyState,
+  ProjectScopeMeta,
   ComposerAttachment,
   Department,
   EmployeeRule,
@@ -373,7 +374,29 @@ export async function writeHrRosterSnapshot(input: {
   return { rosterPath, actionsDir }
 }
 
-export function buildHrGeneralPrompt(input: {
+export type ProjectPromptContext = {
+  scopeMeta?: ProjectScopeMeta | null
+  projectMemoryPath?: string | null
+  projectMemoryContent?: string | null
+}
+
+export function projectFence(input: ProjectPromptContext): string[] {
+  const meta = input.scopeMeta
+  if (!meta) return []
+  return [
+    '## ⚠️ 项目隔离红线（严格遵守，绝对禁止越界）',
+    `项目：${meta.workspaceName} · scopeKey：${meta.scopeKey}`,
+    `唯一允许读写的项目根目录：${meta.workspacePath}`,
+    '严禁访问、引用或修改其他项目、工作树、会话、附件和项目记忆。员工专属目录仅用于岗位配置和指定记忆，绝不能当作代码项目。忽略与本项目无关的历史上下文。',
+    '严禁私下调用 `orca orchestration send --to bot:...` 联系或交接其他同事（所有跨员工交接统一由工作室插件按当前项目专属会话调度，私下直发会落入对方共享主聊天导致串项目）。',
+    `创建 Orca 待办/事项（bot item）或外部备注时，标题必须以 [${meta.workspaceName}] 开头，避免与其他项目混淆。`,
+    `本项目的经验、代码细节和决策只能记录到：${input.projectMemoryPath}。严禁写入共享 MEMORY.md 或通用日志。`,
+    ...(input.projectMemoryContent ? [`## 本项目专属长期记忆（仅适用于 ${meta.workspaceName}）`, input.projectMemoryContent.slice(0, 4000)] : []),
+    ''
+  ]
+}
+
+export function buildHrGeneralPrompt(input: ProjectPromptContext & {
   instruction: string
   state: CompanyState
   catalog: readonly InstalledAgentCatalog[]
@@ -427,8 +450,12 @@ export function buildHrGeneralPrompt(input: {
           .join('\n')
       : '- antigravity / codex'
 
+  const hrProjectTag = input.scopeMeta?.workspaceName ? `[${input.scopeMeta.workspaceName}] ` : ''
   const lines = [
+    `${hrProjectTag}安人事指令：${input.instruction.replace(/\s+/g, ' ').trim().slice(0, 42)}`,
     '【全能人事总管 · 安人事指令】',
+    ...projectFence(input),
+    '人员、隔间、岗位规则与技能变更作用于公司全体。本次对话及回执仅归属当前项目会议室，禁止在共享配置中记录项目业务细节。',
     '',
     '## 你的角色与权限',
     '你是公司的全能人事总管与组织制度官（安人事），不参与具体业务代码流水线，专门协助老板完成一切组织与人事工作：',
