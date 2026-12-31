@@ -441,7 +441,8 @@ button {
 
 #slot-toast:not(:empty) {
   position: fixed;
-  top: 12px;
+  top: 56px;
+  pointer-events: auto;
   left: 50%;
   transform: translateX(-50%);
   width: max-content;
@@ -464,6 +465,20 @@ button {
   border: 1px solid rgba(34, 150, 98, 0.25);
   color: #14532d;
   font-size: 12px;
+}
+
+.toast-bar .chip-x, .skill-chip .chip-x {
+  flex: none;
+  padding: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .toast-bar { animation: toast-in 160ms ease-out; }
+}
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 .toast-bar.error {
@@ -1815,6 +1830,8 @@ button {
 
 .skill-chip {
   display: inline-flex;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 4px;
   padding: 3px 8px;
@@ -1822,6 +1839,50 @@ button {
   background: var(--warm);
   font-size: 11.5px;
 }
+
+.skill-chip.installed {
+  background: rgba(34, 150, 98, 0.12);
+  color: #166534;
+}
+
+.skill-chip-main {
+  min-width: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.skill-chip-main:hover, .skill-chip-main:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.skill-detail { max-width: 760px; overflow-wrap: anywhere; }
+.skill-detail .modal-title-group { flex-wrap: wrap; gap: 6px 10px; }
+.skill-detail .modal-title {
+  max-width: 100%;
+  max-height: 3em;
+  overflow-y: auto;
+}
+.skill-detail .modal-body { display: block; }
+.skill-detail .modal-body > * + * { margin-top: 12px; }
+.skill-detail .skill-chips { align-items: center; }
+.skill-detail .md-content { border-top: 1px solid var(--line); padding-top: 10px; }
+.skill-detail .md-content > :first-child { margin-top: 0; }
+.skill-detail-error { color: var(--danger); }
+.skill-description { white-space: pre-wrap; }
+.skill-path {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--cream);
+  border: 1px solid var(--line);
+}
+.skill-path code { min-width: 0; flex: 1; font-size: 12px; user-select: all; }
+.skill-path .pill-btn { flex: none; }
+#btn-close-skill { margin-left: auto; }
 
 /* Minimalist Workflow & HR Pages */
 .page-grid {

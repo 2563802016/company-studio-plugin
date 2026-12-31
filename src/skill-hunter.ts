@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { cp, lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { cp, lstat, mkdir, open, opendir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { ProjectScopeMeta, EmployeeRule, EmployeeSeat, SkillCatalogEntry, SkillInstallSpec } from './protocol'
@@ -520,18 +521,32 @@ export async function saveMemoryMdForHome(homeDir: string, content: string): Pro
   await writeFile(path.join(homeDir, 'MEMORY.md'), content.trimEnd() + '\n', 'utf8')
 }
 
+// Read only the two display fields, without evaluating YAML tags or references.
+function parseSkillDocument(text: string) {
+  const header = text.match(/^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*\r?$/m)
+  if (!header || header.index !== 0) return { name: '', description: '', markdown: text }
+  const lines = header[1].split(/\r?\n/)
+  function field(key: string) {
+    const index = lines.findIndex((line) => line.startsWith(key + ':'))
+    if (index < 0) return ''
+    const value = lines[index].slice(key.length + 1).trim()
+    if (/^[>|][-+]?$/.test(value)) {
+      const block = []
+      for (let i = index + 1; i < lines.length && /^(?:\s|$)/.test(lines[i]); i++) block.push(lines[i].trim())
+      return block.join(value[0] === '>' ? ' ' : '\n').trim()
+    }
+    return value.replace(/^(["'])(.*)\1$/, '$2')
+  }
+  return {
+    name: field('name'), description: field('description'),
+    markdown: text.slice(header[0].length).replace(/^(?:[ \t]*\r?\n)+/, '').trimEnd() || text
+  }
+}
+
 async function readSkillFrontmatter(skillMdPath: string): Promise<{ name?: string; description?: string }> {
   try {
-    const text = await readFile(skillMdPath, 'utf8')
-    const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---/)
-    if (!match) return {}
-    const fm = match[1]
-    const nameMatch = fm.match(/^name:\s*(.+)$/m)
-    const descMatch = fm.match(/^description:\s*(.+)$/m)
-    return {
-      name: nameMatch?.[1]?.trim().replace(/^["']|["']$/g, ''),
-      description: descMatch?.[1]?.trim().replace(/^["']|["']$/g, '')
-    }
+    const { name, description } = parseSkillDocument(await readFile(skillMdPath, 'utf8'))
+    return { name, description }
   } catch {
     return {}
   }
@@ -840,6 +855,70 @@ export async function listInstalledSkillsForHome(homeDir: string): Promise<strin
   }
 }
 
+async function listSkillCompanions(skillDir: string) {
+  const files: string[] = []
+  async function scan(dir: string, prefix = '') {
+    const entries = await opendir(dir).catch(() => null)
+    if (!entries) return
+    for await (const entry of entries) {
+      const name = entry.name
+      if (entry.isSymbolicLink() || name.startsWith('.') || /^(skill\.md|node_modules)$/i.test(name)) continue
+      if (entry.isFile()) files.push(prefix + name)
+      else if (entry.isDirectory() && !prefix) {
+        const child = await assertLocalPath(skillDir, name)
+        await scan(child, name + '/')
+      }
+      if (files.length >= 30) break
+    }
+  }
+  await scan(skillDir)
+  return files.sort()
+}
+
+export async function readInstalledSkillForHome(homeDir: string, slug: string) {
+  const fail = (error: string) => ({ ok: false as const, error })
+  const safe = typeof slug === 'string' ? sanitizeSlug(slug) : ''
+  if (!safe || safe !== slug || /[\\/]|\.\./.test(slug)) return fail('无效的技能标识')
+  try {
+    const skillDir = await assertLocalPath(homeDir, 'skills', safe)
+    if (!(await lstat(path.join(homeDir, 'skills'))).isDirectory() || !(await lstat(skillDir)).isDirectory()) {
+      return fail('技能目录无效')
+    }
+    const skillMdPath = await assertLocalPath(skillDir, 'SKILL.md')
+    const st = await lstat(skillMdPath)
+    if (!st.isFile() || st.nlink !== 1) return fail('SKILL.md 必须是普通文件')
+    if (st.size > 256 * 1024) return fail('SKILL.md 超过 256 KB，无法预览')
+
+    // Recheck the opened file and bound the read even if it grows after lstat.
+    const file = await open(skillMdPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    let text: string
+    try {
+      const opened = await file.stat()
+      if (opened.dev !== st.dev || opened.ino !== st.ino || opened.size !== st.size || opened.nlink !== 1) {
+        return fail('技能文件已变更，请重新打开')
+      }
+      const bytes = Buffer.alloc(st.size)
+      let offset = 0
+      while (offset < bytes.length) {
+        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset)
+        if (!bytesRead) return fail('技能文件已变更，请重新打开')
+        offset += bytesRead
+      }
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    } finally {
+      await file.close()
+    }
+    const { name, description, markdown } = parseSkillDocument(text)
+    return {
+      ok: true as const, slug: safe, name: name || safe, description, skillDir, skillMdPath,
+      markdown, extraFiles: await listSkillCompanions(skillDir), updatedAt: Math.floor(st.mtimeMs)
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return fail('未找到已安装的技能或 SKILL.md')
+    return fail('无法安全读取技能，请检查文件路径、权限和 UTF-8 编码')
+  }
+}
+
 async function mirrorSkillToAgentDirs(homeDir: string, slug: string): Promise<void> {
   const skillsRoot = path.join(homeDir, 'skills')
   const srcDir = path.join(skillsRoot, slug)
@@ -932,22 +1011,22 @@ export async function installSkillsToHome(
 }
 
 export async function removeSkillFromHome(homeDir: string, slug: string): Promise<boolean> {
-  const safe = sanitizeSlug(slug)
-  if (!safe) return false
-  const dirs = [
-    path.join(homeDir, 'skills', safe),
-    path.join(homeDir, '.agents', 'skills', safe),
-    path.join(homeDir, '.claude', 'skills', safe),
-    path.join(homeDir, '.codex', 'skills', safe)
-  ]
-  let anyRemoved = false
-  for (const dir of dirs) {
+  if (typeof slug !== 'string' || !slug || sanitizeSlug(slug) !== slug) return false
+  try {
+    const dir = await assertLocalPath(homeDir, 'skills', slug)
+    if (!(await lstat(dir)).isDirectory()) return false
+    await rm(dir, { recursive: true })
+  } catch {
+    return false
+  }
+  // Mirrors are optional. Never follow a redirected agent or skills directory.
+  for (const agent of ['.agents', '.claude', '.codex']) {
     try {
+      const dir = await assertLocalPath(homeDir, agent, 'skills', slug)
       await rm(dir, { recursive: true, force: true })
-      anyRemoved = true
     } catch {
-      // ignore
+      // Best effort, as when installing.
     }
   }
-  return anyRemoved
+  return true
 }

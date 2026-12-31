@@ -1423,6 +1423,55 @@ export function renderAnswerModal(snap, seatId, ui) {
   `
 }
 
+export function renderInstalledSkillChip(seatId, slug, rmAttr, green = false) {
+  return `<span class="skill-chip${green ? ' installed' : ''}">
+    <button type="button" class="skill-chip-main" data-view-skill="${esc(slug)}" data-view-skill-seat="${esc(seatId)}" title="点击查看「${esc(slug)}」详情">${green ? '✓ ' : ''}${esc(slug)}</button>
+    <button type="button" class="chip-x" title="卸载此技能" aria-label="卸载「${esc(slug)}」" ${rmAttr}="${esc(slug)}">×</button>
+  </span>`
+}
+
+export function renderSkillDetailModal(snap, ui) {
+  const detail = ui.skillDetailData
+  const slug = ui.skillDetailSlug || detail?.slug
+  const owner = detail?.seatName || snap.liveSeats.find((s) => s.seat.id === ui.skillDetailSeatId)?.seat.name
+  const files = detail?.extraFiles ?? []
+  let body
+  if (ui.skillDetailLoading) {
+    body = '<div class="empty-hint" role="status">正在读取技能详情…</div>'
+  } else if (!detail?.ok) {
+    body = `<div class="skill-detail-error" role="alert">${esc(detail?.error || '无法读取技能详情，请稍后重试')}</div>`
+  } else {
+    body = `
+      ${detail.description ? `<div class="skill-description">${esc(detail.description)}</div>` : ''}
+      <div class="skill-path">
+        <code id="skill-md-path">${esc(detail.skillMdPath)}</code>
+        <button type="button" class="pill-btn" id="btn-copy-skill-path">复制路径</button>
+      </div>
+      ${files.length ? `<div class="skill-chips"><span class="modal-sub">配套文件</span>
+        ${files.map((file) => `<span class="skill-chip">${esc(file)}</span>`).join('')}
+      </div>` : ''}
+      <div class="md-content">${renderSafeMarkdown(detail.markdown)}</div>`
+  }
+  return `
+    <div class="modal-backdrop" id="modal-backdrop">
+      <div class="modal-card skill-detail" role="dialog" aria-modal="true" aria-labelledby="skill-title">
+        <div class="modal-head">
+          <div class="modal-title-group">
+            <div class="modal-title" id="skill-title">✦ ${esc(detail?.name || slug)}</div>
+            <span class="skill-chip installed">${esc(slug)}</span>
+            <span class="modal-sub">归属：${esc(owner || '未知员工')}</span>
+          </div>
+          <button type="button" class="icon-btn" id="btn-close-modal" aria-label="关闭技能详情">×</button>
+        </div>
+        <div class="modal-body">${body}</div>
+        <div class="modal-foot">
+          ${detail?.ok ? '<button type="button" class="pill-btn danger-soft" id="btn-remove-skill">卸载此技能</button>' : ''}
+          <button type="button" class="pill-btn" id="btn-close-skill">${ui.skillDetailReturnModal ? '返回' : '关闭'}</button>
+        </div>
+      </div>
+    </div>`
+}
+
 export function renderRulesModal(snap, seatId, ui) {
   const businessSeats = snap.liveSeats.filter((s) => !s.seat.locked && s.seat.roleId !== 'hr')
   const target =
@@ -1546,10 +1595,7 @@ export function renderRulesModal(snap, seatId, ui) {
                 target.installedSkills.length === 0
                   ? '<span style="font-size:11.5px;color:var(--muted);">暂无技能 · 可在上方让安人事搜装或直接搜 GitHub</span>'
                   : target.installedSkills
-                      .map(
-                        (slug) =>
-                          `<span class="skill-chip" style="background:rgba(34,150,98,0.12);color:#166534;">✓ ${esc(slug)}<button type="button" class="chip-x" title="卸载此技能" data-modal-rm-skill="${esc(slug)}">×</button></span>`
-                      )
+                      .map((slug) => renderInstalledSkillChip(target.seat.id, slug, 'data-modal-rm-skill', true))
                       .join('')
               }
             </div>
@@ -1786,7 +1832,7 @@ export function renderSettingsDrawer(snap, selected) {
               <button type="button" class="pill-btn" id="drw-open-rules">＋ 规则</button>
             </div>
             <div class="skill-chips">
-              ${installedSkills.map((slug) => `<span class="skill-chip">${esc(slug)}<button type="button" class="chip-x" title="卸载技能" data-drw-rm-skill="${esc(slug)}">×</button></span>`).join('') || '<span class="modal-sub">暂无技能</span>'}
+              ${installedSkills.map((slug) => renderInstalledSkillChip(seat.id, slug, 'data-drw-rm-skill')).join('') || '<span class="modal-sub">暂无技能</span>'}
             </div>
           </div>
 
@@ -2114,10 +2160,7 @@ export function renderHrPage(snap, ui) {
                 targetSeat.installedSkills.length === 0
                   ? '<span style="font-size:11.5px;color:var(--muted);">暂无技能 · 可在上方派安人事去 GitHub 淘，或直接搜索安装</span>'
                   : targetSeat.installedSkills
-                      .map(
-                        (slug) =>
-                          `<span class="skill-chip" style="background:rgba(34,150,98,0.12);color:#166534;">✓ ${esc(slug)}<button type="button" class="chip-x" title="卸载此技能" data-hr-rm-skill="${esc(slug)}">×</button></span>`
-                      )
+                      .map((slug) => renderInstalledSkillChip(targetSeat.seat.id, slug, 'data-hr-rm-skill', true))
                       .join('')
               }
             </div>

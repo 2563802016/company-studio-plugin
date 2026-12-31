@@ -28,6 +28,7 @@ import {
   renderProjectMenu,
   renderRulesModal,
   renderSettingsDrawer,
+  renderSkillDetailModal,
   renderTeamDrawer,
   renderTeamOverview,
   renderVoiceControlMarkup,
@@ -56,6 +57,11 @@ let lastMeetingWorking = ''
 let lastTeamOverview = ''
 const feedResize = new ResizeObserver(() => {
   if (ui.meetingPinnedBottom) scrollMeetingFeedToBottom(false)
+})
+// A narrow hall may wrap the topbar onto another line.
+const topbarResize = new ResizeObserver(([entry]) => {
+  const slot = document.getElementById('slot-toast')
+  if (slot) slot.style.top = Math.max(56, entry.target.offsetTop + entry.target.offsetHeight + 4) + 'px'
 })
 let lastDockSig = null
 
@@ -158,7 +164,13 @@ const createUiState = () => ({
   projectMenuOpen: false,
   modelPopoverOpen: false,
   newSessionMode: false,
-  activeModal: null, // 'answer' | 'rules' | 'memory' | null
+  activeModal: null, // 'answer' | 'rules' | 'memory' | 'skill' | null
+  skillDetailLoading: false,
+  skillDetailData: null,
+  skillDetailSeatId: null,
+  skillDetailSlug: null,
+  skillDetailReturnModal: null,
+  skillDetailReturnScroll: 0,
   activeDrawer: null, // 'team' | 'settings' | 'cubicles' | null
   focusDeptId: null,
   emptyDeskMenu: null, // { departmentId, slotIndex, x, y, showMoveList }
@@ -271,6 +283,7 @@ async function req(name, input = {}) {
 
 async function switchLocalScope(scopeKey) {
   if (!scopeKey || scopeKey === boundScopeKey || MODE !== 'sidebar') return
+  clearBannerTimer()
   closeSuggestMenu()
   stopVoiceTimer()
   void cancelVoiceRecording()
@@ -313,9 +326,44 @@ async function refreshCurrentScopeQuietly() {
   } else renderDynamic()
 }
 
+let bannerTimer = null
+let bannerRemainingMs = 0
+let bannerStartedAt = 0
+
+function clearBannerTimer() {
+  clearTimeout(bannerTimer)
+  bannerTimer = null
+  bannerRemainingMs = 0
+  bannerStartedAt = 0
+}
+
+function resumeBannerTimer() {
+  if (!ui.banner || bannerTimer !== null) return
+  bannerStartedAt = performance.now()
+  bannerTimer = setTimeout(() => {
+    clearBannerTimer()
+    ui.banner = null
+    ui.bannerError = false
+    renderToast()
+  }, bannerRemainingMs)
+}
+
+function pauseBannerTimer() {
+  if (bannerTimer === null) return
+  clearTimeout(bannerTimer)
+  bannerTimer = null
+  bannerRemainingMs = Math.max(1200, bannerRemainingMs - (performance.now() - bannerStartedAt))
+}
+
 function setBanner(msg, isError = false) {
+  clearBannerTimer()
   ui.banner = msg
   ui.bannerError = isError
+  if (msg) {
+    bannerRemainingMs = isError ? 6500 : 3200
+    if (!document.getElementById('slot-toast')?.matches(':hover')) resumeBannerTimer()
+  }
+  renderToast()
 }
 
 function pickDefaultModelForAgent(catalog, agentId) {
@@ -704,6 +752,8 @@ function ensureShell() {
       <div id="slot-overlays"></div>
     </div>
   `
+  topbarResize.disconnect()
+  topbarResize.observe(document.getElementById('slot-topbar'))
   document.getElementById('btn-rot-l').onclick = () => sceneCtrl?.rotate(-0.24)
   const expand = document.getElementById('btn-stage-expand')
   if (expand) expand.onclick = () => {
@@ -951,16 +1001,18 @@ function renderToast() {
     ? `<div class="toast-bar error"><span>${esc(snapshot.cliWarning)}</span><button type="button" class="pill-btn" id="btn-retry-cli">重试</button></div>`
     : ''
   const msgBar = ui.banner
-    ? `<div class="toast-bar${ui.bannerError ? ' error' : ''}"><span>${esc(ui.banner)}</span><button type="button" class="chip-x" id="btn-dismiss-toast">×</button></div>`
+    ? `<div class="toast-bar${ui.bannerError ? ' error' : ''}" role="status"><span>${esc(ui.banner)}</span><button type="button" class="chip-x" id="btn-dismiss-toast" aria-label="关闭提示">×</button></div>`
     : ''
-  slot.innerHTML = cliErr + msgBar
+  const markup = cliErr + msgBar
+  if (slot.toastMarkup === markup) return
+  slot.toastMarkup = markup
+  slot.innerHTML = markup
+  slot.onmouseenter = pauseBannerTimer
+  slot.onmouseleave = resumeBannerTimer
   const retry = document.getElementById('btn-retry-cli')
   if (retry) retry.onclick = () => void doFullRefresh()
   const dismiss = document.getElementById('btn-dismiss-toast')
-  if (dismiss) dismiss.onclick = () => {
-    setBanner(null)
-    renderToast()
-  }
+  if (dismiss) dismiss.onclick = () => setBanner(null)
 }
 
 function syncOfficeLayout() {
@@ -1063,6 +1115,8 @@ function renderDynamic() {
       html = renderAnswerModal(snap, ui.answerSeatId, ui)
     } else if (ui.activeModal === 'rules' && selected) {
       html = renderRulesModal(snap, selected.seat.id, ui)
+    } else if (ui.activeModal === 'skill') {
+      html = renderSkillDetailModal(snap, ui)
     } else if (ui.activeModal === 'memory' && selected) {
       html = renderMemoryModal(snap, ui)
     } else if (ui.activeDrawer === 'team') {
@@ -1887,19 +1941,11 @@ function bindAllEvents(selected) {
   const modalBg = document.getElementById('modal-backdrop')
   if (modalBg) {
     modalBg.onclick = (e) => {
-      if (e.target === modalBg) {
-        ui.activeModal = null
-        renderDynamic()
-      }
+      if (e.target === modalBg) closeActiveModal()
     }
   }
   const closeModalBtn = document.getElementById('btn-close-modal')
-  if (closeModalBtn) {
-    closeModalBtn.onclick = () => {
-      ui.activeModal = null
-      renderDynamic()
-    }
-  }
+  if (closeModalBtn) closeModalBtn.onclick = closeActiveModal
   const drawerBg = document.getElementById('drawer-backdrop')
   if (drawerBg) {
     drawerBg.onclick = (e) => {
@@ -1921,9 +1967,96 @@ function bindAllEvents(selected) {
   bindAnswerModalEvents()
   bindMemoryModalEvents(selected)
   bindRulesModalEvents(selected)
+  bindInstalledSkillViewButtons()
   bindSettingsDrawerEvents(selected)
   bindWorkflowEvents()
   bindHrPageEvents()
+}
+
+let skillDetailRequest = 0
+
+function closeActiveModal() {
+  const isSkill = ui.activeModal === 'skill'
+  ui.activeModal = isSkill ? ui.skillDetailReturnModal : null
+  if (isSkill) {
+    ++skillDetailRequest
+    ui.skillDetailLoading = false
+    ui.skillDetailData = null
+    ui.skillDetailSlug = ui.skillDetailSeatId = ui.skillDetailReturnModal = null
+  }
+  renderDynamic()
+  if (isSkill) {
+    const previous = rootEl.querySelector('.modal-body, .drawer-body')
+    if (previous) previous.scrollTop = ui.skillDetailReturnScroll
+  }
+}
+
+async function openSkillDetailModal(seatId, slug) {
+  const request = ++skillDetailRequest
+  ui.skillDetailReturnModal = ui.activeModal === 'rules' ? 'rules' : null
+  ui.skillDetailReturnScroll = rootEl.querySelector('.modal-body, .drawer-body')?.scrollTop || 0
+  ui.skillDetailSeatId = seatId
+  ui.skillDetailSlug = slug
+  ui.skillDetailLoading = true
+  ui.skillDetailData = null
+  ui.activeModal = 'skill'
+  renderDynamic()
+  let detail
+  try {
+    detail = await req('studio.readInstalledSkill', { seatId, slug })
+  } catch (err) {
+    if (err === staleScope) return
+    detail = { ok: false, error: `读取技能失败：${err.message || err}` }
+  }
+  if (request !== skillDetailRequest || ui.activeModal !== 'skill') return
+  ui.skillDetailData = detail
+  ui.skillDetailLoading = false
+  renderDynamic()
+}
+
+async function copySkillPath() {
+  const path = document.getElementById('skill-md-path')
+  if (!path) return
+  try {
+    await navigator.clipboard.writeText(path.textContent)
+    if (path.isConnected) setBanner('已复制技能路径')
+  } catch {
+    if (!path.isConnected) return
+    const selection = window.getSelection()
+    selection?.selectAllChildren(path)
+    setBanner(selection ? '路径已选中，请手动复制' : '请手动复制技能路径')
+  }
+}
+
+async function uninstallSkill(btn, seatId, slug, request = null) {
+  btn.disabled = true
+  try {
+    const res = await req('studio.removeSkill', { seatId, slug })
+    snapshot = res.snapshot
+    setBanner(res.removed ? `已卸载技能「${slug}」` : `未能卸载技能「${slug}」`, !res.removed)
+    if (request !== null && (request !== skillDetailRequest || ui.activeModal !== 'skill')) return
+    if (request !== null && res.removed) closeActiveModal()
+    else renderDynamic()
+  } catch (err) {
+    if (err !== staleScope) setBanner(`卸载失败：${err.message || err}`, true)
+  } finally {
+    btn.disabled = false
+  }
+}
+
+function bindInstalledSkillViewButtons() {
+  rootEl.querySelectorAll('[data-view-skill]').forEach((btn) => {
+    const { viewSkillSeat: seatId, viewSkill: slug } = btn.dataset
+    btn.onclick = () => openSkillDetailModal(seatId, slug)
+    const remove = btn.parentElement.querySelector('[data-hr-rm-skill], [data-modal-rm-skill], [data-drw-rm-skill]')
+    if (remove) remove.onclick = () => uninstallSkill(remove, seatId, slug)
+  })
+  if (ui.activeModal !== 'skill') return
+  document.getElementById('btn-close-skill').onclick = closeActiveModal
+  const copy = document.getElementById('btn-copy-skill-path')
+  if (copy) copy.onclick = copySkillPath
+  const remove = document.getElementById('btn-remove-skill')
+  if (remove) remove.onclick = () => uninstallSkill(remove, ui.skillDetailSeatId, ui.skillDetailSlug, skillDetailRequest)
 }
 
 function bindMemoryModalEvents(selected) {
@@ -2044,7 +2177,6 @@ function syncComposerFeedback(target, meetingHint = '') {
 function composerError(target, message, missingTarget = false) {
   ui.composerError = { target, message, missingTarget }
   setBanner(message, true)
-  renderToast()
   syncComposerFeedback(target)
 }
 
@@ -2102,7 +2234,6 @@ async function sendComposer(target, seatId) {
   ui.composerError = null
   ui.sendingTarget = target
   setBanner(null)
-  renderToast()
   syncComposerFeedback(target)
   try {
     const res = await req(method, input)
@@ -2168,7 +2299,6 @@ function setComposerDraft(targetKey, value) {
   if (ui.composerError?.target === targetKey) {
     if (ui.banner === ui.composerError.message) {
       setBanner(null)
-      renderToast()
     }
     ui.composerError = null
     if (targetKey !== 'meeting') syncComposerFeedback(targetKey)
@@ -3025,16 +3155,6 @@ function bindRulesModalEvents(selected) {
   if (ghBtn) ghBtn.onclick = () => void runGithubSkillSearch(ui.ghQuery)
   bindGithubSkillInstallButtons(seatId)
 
-  rootEl.querySelectorAll('[data-modal-rm-skill]').forEach((btn) => {
-    btn.onclick = async () => {
-      const slug = btn.dataset.modalRmSkill
-      const res = await req('studio.removeSkill', { seatId, slug })
-      snapshot = res.snapshot
-      setBanner(`已卸载技能「${slug}」`)
-      renderDynamic()
-    }
-  })
-
   rootEl.querySelectorAll('[data-move-rule-scope]').forEach((btn) => {
     btn.onclick = async () => {
       snapshot = await req('studio.moveRuleScope', {
@@ -3065,7 +3185,7 @@ function bindRulesModalEvents(selected) {
 }
 
 function bindSettingsDrawerEvents(selected) {
-  if (ui.activeDrawer !== 'settings' || !selected) return
+  if (ui.activeModal || ui.activeDrawer !== 'settings' || !selected) return
   const seatId = selected.seat.id
 
   for (const [id, key] of [['drw-name', 'name'], ['drw-title', 'title'], ['drw-purpose', 'soulPurpose']]) {
@@ -3077,7 +3197,6 @@ function bindSettingsDrawerEvents(selected) {
       snapshot = await req('studio.updateSeat', { seatId, patch: { [key]: value } })
       if (key === 'soulPurpose') {
         setBanner('已保存岗位职责')
-        renderToast()
       }
       if (!isUserInteractingWithForm()) renderDynamic()
     }
@@ -3115,13 +3234,6 @@ function bindSettingsDrawerEvents(selected) {
     btn.onclick = () => {
       if (!selected.seat.locked && selected.seat.roleId !== 'hr') ui.equipSeatId = seatId
       openHrPage('hr-gh-query')
-    }
-  })
-  rootEl.querySelectorAll('[data-drw-rm-skill]').forEach((btn) => {
-    btn.onclick = async () => {
-      const res = await req('studio.removeSkill', { seatId, slug: btn.dataset.drwRmSkill })
-      snapshot = res.snapshot
-      renderDynamic()
     }
   })
 
@@ -3438,16 +3550,6 @@ function bindHrPageEvents() {
     }
   })
 
-  rootEl.querySelectorAll('[data-hr-rm-skill]').forEach((btn) => {
-    btn.onclick = async () => {
-      if (!curTargetId) return
-      const slug = btn.dataset.hrRmSkill
-      const res = await req('studio.removeSkill', { seatId: curTargetId, slug })
-      snapshot = res.snapshot
-      setBanner(`已撤回卸载技能「${slug}」`)
-      renderDynamic()
-    }
-  })
   rootEl.querySelectorAll('[data-hr-toggle-skill]').forEach((btn) => {
     btn.onclick = async () => {
       if (!curTargetId) return

@@ -1,8 +1,9 @@
 ﻿/// <reference types="node" />
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import type { CompanyState } from './protocol'
 import {
@@ -14,6 +15,9 @@ import {
   buildProjectMemorySlug,
   installSkillsToHome,
   migrateEmployeeHomeToOfficialBot,
+  readInstalledSkillForHome,
+  removeSkillFromHome,
+  resolveSeatHomeDir,
   searchCompanySkills
 } from './skill-hunter'
 import * as workerMod from './worker'
@@ -146,6 +150,112 @@ describe('Skill installation boundaries', () => {
       assert.deepEqual(await readdir(target), ['skills'])
       assert.deepEqual(await searchCompanySkills(), [])
       assert.equal(requests.length, 0)
+    }))
+
+  test('readInstalledSkill reads only the requested employee home and returns display metadata and companions', () =>
+    withFixture(async (home, employeesRoot, requests) => {
+      const host = mockHost({
+        settings: { employeesRoot },
+        results: {
+          'workspace.list': { workspaces: [], truncated: false }, 'project.list': { projects: [], truncated: false },
+          'workspace.readContext': null, 'statusBar.update': { ok: true }
+        }
+      })
+      const worker = await mountWorker(workerMod, { host })
+      try {
+        const snap = await worker.request('studio.snapshot', { refreshCli: false })
+        const seat = snap.state.seats[0]
+        const homeDir = resolveSeatHomeDir(seat, employeesRoot)
+        assert.ok(homeDir.startsWith(employeesRoot + path.sep))
+        const skillDir = path.join(homeDir, 'skills', 'demo')
+        const skillMdPath = path.join(skillDir, 'SKILL.md')
+        for (const dir of ['scripts', 'scripts/deeper', '.private', 'node_modules']) {
+          await mkdir(path.join(skillDir, dir), { recursive: true })
+          await writeFile(path.join(skillDir, dir, 'run.py'), '')
+        }
+        await writeFile(path.join(home, 'secret'), '')
+        await symlink(home, path.join(skillDir, 'escaped'), 'junction')
+        await writeFile(path.join(skillDir, 'README.md'), '')
+        await writeFile(skillMdPath, '---\r\nname: "演示"\r\ndescription: \'技能简介\'\r\n---\r\n\r\n# 内容\r\n')
+        const input = { seatId: seat.id, slug: 'demo', scopeKey: snap.scopeKey }
+        const result = await worker.request('studio.readInstalledSkill', input)
+        assert.deepEqual(result, {
+          ok: true, seatId: seat.id, seatName: seat.name, homeDir, skillDir, skillMdPath, slug: 'demo',
+          name: '演示', description: '技能简介', markdown: '# 内容', extraFiles: ['README.md', 'scripts/run.py'],
+          updatedAt: Math.floor((await stat(skillMdPath)).mtimeMs)
+        })
+        for (const slug of ['../secret', 'a/b', 'a\\b', 'a..b', ' demo', 'DEMO', 'a'.repeat(65), '']) {
+          const invalid = await worker.request('studio.readInstalledSkill', { ...input, slug })
+          assert.equal(invalid.ok, false)
+          assert.equal(invalid.error, '无效的技能标识')
+          assert.equal(invalid.markdown, '')
+        }
+        const missing = await worker.request('studio.readInstalledSkill', { ...input, slug: 'missing' })
+        assert.equal(missing.ok, false)
+        assert.ok(missing.error?.includes('未找到'))
+        const unknown = await worker.request('studio.readInstalledSkill', { ...input, seatId: 'nobody' })
+        assert.equal(unknown.ok, false)
+        assert.equal(unknown.error, '未找到对应员工')
+        assert.equal(requests.length, 0)
+      } finally {
+        await worker.deactivate()
+      }
+    }))
+
+  test('installed skill details refuse junctions at each level and hard-linked markers', () =>
+    withFixture(async (home, target) => {
+      const root = path.join(target, 'skills')
+      const outside = path.join(home, 'demo')
+      await mkdir(outside)
+      await writeFile(path.join(outside, 'SKILL.md'), 'private')
+      await symlink(home, root, 'junction')
+      assert.equal((await readInstalledSkillForHome(target, 'demo')).ok, false)
+      await rm(root, { recursive: true })
+      await mkdir(root)
+      await symlink(outside, path.join(root, 'demo'), 'junction')
+      assert.equal((await readInstalledSkillForHome(target, 'demo')).ok, false)
+      for (const slug of ['linked', 'hard']) {
+        const dir = path.join(root, slug)
+        await mkdir(dir)
+        const marker = path.join(dir, 'SKILL.md')
+        if (slug === 'linked') await symlink(outside, marker, 'junction')
+        else await link(path.join(outside, 'SKILL.md'), marker)
+        assert.equal((await readInstalledSkillForHome(target, slug)).ok, false)
+      }
+    }))
+
+  test('installed skill details enforce byte and companion limits and preserve frontmatter-only documents', () =>
+    withFixture(async (_, target) => {
+      const dir = path.join(target, 'skills', 'demo')
+      await mkdir(dir, { recursive: true })
+      const file = path.join(dir, 'SKILL.md')
+      await writeFile(file, 'x'.repeat(256 * 1024 + 1))
+      const large = await readInstalledSkillForHome(target, 'demo')
+      assert.ok(!large.ok && large.error.includes('256 KB'))
+      await writeFile(file, 'x'.repeat(256 * 1024))
+      const max = await readInstalledSkillForHome(target, 'demo')
+      assert.ok(max.ok && max.markdown.length === 256 * 1024 && max.name === 'demo')
+      const text = '---\ndescription: >-\n  first\n  second\n---\n'
+      await writeFile(file, text)
+      for (let i = 0; i < 35; i++) await writeFile(path.join(dir, i + '.txt'), '')
+      const result = await readInstalledSkillForHome(target, 'demo')
+      assert.ok(result.ok && result.extraFiles.length === 30 && result.markdown === text && result.description === 'first second')
+    }))
+
+  test('skill uninstall removes local mirrors but leaves redirected folders untouched', () =>
+    withFixture(async (home, target) => {
+      const outside = path.join(home, 'demo')
+      const primary = path.join(target, 'skills')
+      const mirror = path.join(target, '.codex', 'skills')
+      for (const root of [home, primary, mirror]) await mkdir(path.join(root, 'demo'), { recursive: true })
+      await writeFile(path.join(outside, 'SKILL.md'), 'keep')
+      await mkdir(path.join(target, '.agents'))
+      await symlink(home, path.join(target, '.agents', 'skills'), 'junction')
+      assert.equal(await removeSkillFromHome(target, '../demo'), false)
+      assert.equal(await removeSkillFromHome(target, 'demo'), true)
+      assert.deepEqual(await readdir(primary), [])
+      assert.deepEqual(await readdir(mirror), [])
+      assert.equal(await readFile(path.join(outside, 'SKILL.md'), 'utf8'), 'keep')
     }))
 })
 
@@ -1929,6 +2039,93 @@ describe('V6 聚焦办公室与管理抽屉', () => {
       assert.ok(!html.includes(payload))
       assert.ok(!/<img |background:&quot;/.test(html))
     }
+  })
+
+  test('临时提示按时消失，悬停暂停，手动关闭取消计时并保留 CLI 警告', async () => {
+    const app = await readFile(new URL('../ui/office-app.js', import.meta.url), 'utf8')
+    const css = await readFile(new URL('../ui/styles.css', import.meta.url), 'utf8')
+    assert.match(css, /#slot-toast:not\(:empty\)\s*\{[^}]*top: 56px;/)
+    assert.match(app, /async function switchLocalScope[^}]+clearBannerTimer\(\)/)
+    const slot = { innerHTML: '', matches: () => false, onmouseenter() {}, onmouseleave() {} }
+    const dismiss = { onclick() {} }
+    const ui = { banner: null, bannerError: false }
+    let now = 0
+    const timers = new Map<() => void, number>()
+    // Run the real timer and toast code without booting the office or making host calls.
+    const setBanner = runInNewContext([
+      app.slice(app.indexOf('let bannerTimer'), app.indexOf('function pickDefaultModelForAgent')),
+      app.slice(app.indexOf('function renderToast()'), app.indexOf('function syncOfficeLayout()')),
+      'setBanner'
+    ].join('\n'), {
+      ui, snapshot: { cliAvailable: false, cliWarning: 'CLI unavailable' }, esc: (await loadViews()).esc,
+      document: { getElementById: (id: string) => id === 'slot-toast' ? slot : id === 'btn-dismiss-toast' ? dismiss : null },
+      performance: { now: () => now },
+      setTimeout: (fn: () => void, delay: number) => { timers.set(fn, delay); return fn },
+      clearTimeout: (fn: () => void) => timers.delete(fn)
+    })
+    setBanner('temporary')
+    assert.deepEqual([...timers.values()], [3200])
+    now = 500
+    slot.onmouseenter()
+    assert.equal(timers.size, 0)
+    now = 10000
+    slot.onmouseleave()
+    assert.deepEqual([...timers.values()], [2700])
+    now += 2600
+    slot.onmouseenter()
+    slot.onmouseleave()
+    assert.deepEqual([...timers.values()], [1200])
+    setBanner('error', true)
+    assert.deepEqual([...timers.values()], [6500])
+    const [expire] = timers.keys()
+    expire()
+    assert.equal(ui.banner, null)
+    assert.equal(ui.bannerError, false)
+    assert.ok(slot.innerHTML.includes('CLI unavailable') && !slot.innerHTML.includes('btn-dismiss-toast'))
+    setBanner('again')
+    dismiss.onclick()
+    assert.equal(timers.size, 0)
+    assert.ok(slot.innerHTML.includes('btn-retry-cli') && !slot.innerHTML.includes('again'))
+  })
+
+  test('制度官、规则及配置抽屉的技能查看与卸载按钮并列，绑定实际目标员工', async () => {
+    const views = await loadViews()
+    const target = { ...qa, seat: { ...qa.seat, id: 'qa' + payload } }
+    const data = { ...snap, liveSeats: [dev, target] }
+    const ui = { equipSeatId: target.seat.id, stewardTargetId: target.seat.id }
+    for (const [html, attr] of [
+      [views.renderHrPage(data, ui), 'data-hr-rm-skill'],
+      [views.renderRulesModal(data, 'dev', ui), 'data-modal-rm-skill'],
+      [views.renderSettingsDrawer(data, target), 'data-drw-rm-skill']
+    ]) {
+      const chip = html.match(/<span class="skill-chip(?: installed)?">[\s\S]*?<\/span>/)?.[0] ?? ''
+      inOrder(chip, 'data-view-skill="skill' + escaped + '"', 'data-view-skill-seat="qa' + escaped + '"',
+        '</button>', attr + '="skill' + escaped + '"')
+      assert.equal(chip.match(/<button\b/g)?.length, 2)
+      assert.match(chip, /<\/button>\s*<button[^>]*class="chip-x"/)
+      assert.ok(!chip.includes(payload))
+    }
+  })
+
+  test('技能详情转义元数据、正文和读取错误，支持返回规则弹窗', async () => {
+    const { renderSkillDetailModal } = await loadViews()
+    const ui = { activeModal: 'skill', skillDetailSlug: 'slug' + payload, skillDetailReturnModal: 'rules' }
+    const detail = {
+      ok: true, name: 'name' + payload, seatName: 'owner' + payload, description: 'description' + payload,
+      skillMdPath: 'path' + payload, extraFiles: ['files/' + payload],
+      markdown: '# 文档\n- body' + payload + '\n[bad](javascript:alert(1))\n~~~\n<script>bad()</script>\n~~~'
+    }
+    const html = renderSkillDetailModal(snap, { ...ui, skillDetailData: detail })
+    for (const key of ['slug', 'name', 'owner', 'description', 'path', 'files/', 'body']) {
+      assert.ok(html.includes(key + escaped))
+    }
+    for (const marker of ['复制路径', '卸载此技能', '返回', '<h3>文档</h3>', '<pre><code>&lt;script&gt;']) {
+      assert.ok(html.includes(marker))
+    }
+    assert.ok(!/<img\b|<script\b|href="javascript:/i.test(html))
+    const failure = renderSkillDetailModal(snap, { ...ui, skillDetailData: { ok: false, error: 'error' + payload } })
+    assert.ok(failure.includes('error' + escaped) && !failure.includes(payload))
+    assert.ok(renderSkillDetailModal(snap, { ...ui, skillDetailLoading: true }).includes('正在读取技能详情…'))
   })
 
   test('聚焦布局只有管理入口，工作条变化时立即对齐已贴底的会议流', async () => {

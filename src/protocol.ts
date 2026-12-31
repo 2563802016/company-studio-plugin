@@ -310,6 +310,22 @@ export type LiveSeatView = {
   memoryJournalCount: number
 }
 
+export type InstalledSkillDetail = {
+  ok: boolean
+  seatId: string
+  seatName: string
+  slug: string
+  name: string
+  description: string
+  homeDir: string
+  skillDir: string
+  skillMdPath: string
+  markdown: string
+  extraFiles: string[]
+  updatedAt: number | null
+  error?: string | null
+}
+
 export type SkillCatalogEntry = {
   slug: string
   name: string
@@ -594,6 +610,10 @@ declare module 'orca' {
     'studio.installSkills': {
       input: { scopeKey?: string | null; seatId: string; skills: SkillInstallSpec[] }
       output: { installed: string[]; skipped: string[]; snapshot: StudioSnapshot }
+    }
+    'studio.readInstalledSkill': {
+      input: { scopeKey?: string | null; seatId: string; slug: string }
+      output: InstalledSkillDetail
     }
     'studio.removeSkill': {
       input: { scopeKey?: string | null; seatId: string; slug: string }

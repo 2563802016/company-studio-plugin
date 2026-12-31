@@ -16,6 +16,7 @@ import type {
   EmployeeSeat,
   HandoffPolicy,
   InstalledAgentCatalog,
+  InstalledSkillDetail,
   LiveSeatStatus,
   LiveSeatView,
   SubtaskWorkerView,
@@ -82,6 +83,7 @@ import {
   listInstalledSkillsForHome,
   migrateEmployeeHomeToOfficialBot,
   readDiskRulesForHome,
+  readInstalledSkillForHome,
   readMemoryFilesForHome,
   removeEmployeeRuleFile,
   removeSkillFromHome,
@@ -2115,7 +2117,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     'dispatchTask', 'meetingSend', 'meetingForward', 'meetingMarkRead', 'meetingSyncReports',
     'stopSubtask', 'stopEmployeeWork', 'markReplyRead', 'handoffOutput', 'readEmployeeOutput', 'readSubtaskOutput', 'openEmployeeChat', 'createRun',
     'advanceStep', 'searchWorkspaceFiles', 'saveAttachment', 'readEmployeeMemory',
-    'resetScopeSessions'
+    'readInstalledSkill', 'resetScopeSessions'
   ])
   const handle = (name: string, fn: (input: any, scopeKey: string) => Promise<any>) => {
     orca.panels.handle(name as any, async (raw: any) => {
@@ -3273,6 +3275,18 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     if (installed.length) await saveState(scopeKey, cur, true)
     const snapshot = await broadcastUpdate(false, scopeKey)
     return { installed, skipped, snapshot }
+  })
+
+  handle('studio.readInstalledSkill', async ({ seatId, slug }, scopeKey): Promise<InstalledSkillDetail> => {
+    const seat = projectState(scopeKey).seats.find((s) => s.id === seatId)
+    const homeDir = seat ? resolveSeatHomeDir(seat, (await readSettings()).employeesRoot) : ''
+    const owner = { seatId, seatName: seat?.name ?? '', homeDir }
+    const detail = seat ? await readInstalledSkillForHome(homeDir, slug) : { ok: false as const, error: '未找到对应员工' }
+    if (detail.ok) return { ...owner, ...detail }
+    return {
+      ...owner, ...detail, slug, name: '', description: '', skillDir: '', skillMdPath: '',
+      markdown: '', extraFiles: [], updatedAt: null
+    }
   })
 
   handle('studio.removeSkill', async ({ seatId, slug }, scopeKey) => {
