@@ -1056,6 +1056,140 @@ describe('V5 项目隔离红线', () => {
       start, stored, close, poll: () => poll(), force: (id: string) => { forcedId = id } }
   }
 
+  test('V6.3 轮询只记录一秒至不足一天的真实派活耗时', async () => {
+    const f = await fixture()
+    const originalNow = Date.now
+    try {
+      let now = originalNow()
+      Date.now = () => now
+      for (const elapsed of [999, 1000, 3210, 72000, 86400000]) {
+        await f.dispatch(f.A)
+        now += elapsed
+        f.finish(f.launches[0].id, `汇报 ${elapsed}`)
+        await f.poll()
+        const report = (await f.snap(f.A)).state.meetingFeed?.find((m) => m.content === `汇报 ${elapsed}`)
+        assert.equal(report?.kind, 'employee_report')
+        assert.equal(report?.durationMs ?? null, elapsed >= 1000 && elapsed < 86400000 ? elapsed : null)
+      }
+    } finally {
+      Date.now = originalNow
+      await f.close()
+    }
+  })
+
+  test('V6.3 转交历史回复只发送该条汇报并保留其他回复未读状态', async () => {
+    const f = await fixture()
+    try {
+      for (const text of ['第一条独立结论', '第二条独立结论']) {
+        await f.dispatch(f.A)
+        f.finish(f.launches[0].id, text)
+        await f.poll()
+      }
+      const reports = (await f.snap(f.A)).state.meetingFeed!.filter((m) => m.kind === 'employee_report')
+      assert.equal(reports.length, 2)
+      const { employeeForwardInput } = await import(new URL('../ui/office-views.js', import.meta.url).href)
+      const result = await f.worker.request('studio.meetingForward', {
+        scopeKey: f.A, ...employeeForwardInput(reports[0], 'dev', 'qa')
+      })
+      assert.ok(result.outcome.delivered)
+      const sent = f.launches.at(-1)!.prompt
+      assert.match(sent, /第一条独立结论/)
+      assert.ok(!sent.includes('第二条独立结论') && !sent.includes('甲的需求'))
+      const updated = result.snapshot.state.meetingFeed!.filter((m) => m.kind === 'employee_report')
+      assert.deepEqual(updated.map((m) => [m.id, m.decisionState, m.unread]), [
+        [reports[0].id, 'forwarded', false], [reports[1].id, 'pending', true]
+      ])
+      assert.ok(result.snapshot.liveSeats.find((s) => s.seat.id === 'dev')?.seat.hasUnreadReply)
+    } finally { await f.close() }
+  })
+
+  test('V6.3 转交失败不清除未读或生成已转交记录', async () => {
+    const f = await fixture('orca-bot', false, true)
+    try {
+      const scopeKey = f.A
+      await f.worker.request('studio.dispatchTask', { scopeKey, seatId: 'qa', prompt: '核对结果' })
+      f.finish(f.launches[0].id, '等待转交的汇报')
+      await f.poll()
+      const feed = (await f.snap(scopeKey)).state.meetingFeed!
+      const message = feed.find((m) => m.kind === 'employee_report')!
+      assert.ok(message.unread)
+      const result = await f.worker.request('studio.meetingForward', {
+        scopeKey, messageId: message.id, fromSeatId: 'qa', toSeatId: 'dev'
+      })
+      assert.equal(result.outcome.delivered, false)
+      assert.deepEqual(result.snapshot.state.meetingFeed, feed)
+    } finally { await f.close() }
+  })
+
+  test('V6.2 安人事委派只在源项目记录指令和附件，不刷新 CLI', async () => {
+    const f = await fixture()
+    try {
+      await f.snap(f.B)
+      const before = structuredClone(f.stored().scopes![f.B])
+      const calls = { ...f.calls }
+      const file = await f.worker.request('studio.saveAttachment', {
+        scopeKey: f.A, dataBase64: 'aW1hZ2U=', mimeType: 'image/png', fileName: '组织图.png'
+      })
+      const res = await f.worker.request('studio.delegateToSteward', {
+        scopeKey: f.A, targetSeatId: 'dev', instruction: '  评估岗位  ', mode: 'general',
+        attachments: [file]
+      })
+      assert.ok(res.outcome.delivered)
+      assert.deepEqual(f.calls, calls)
+      assert.deepEqual(f.stored().scopes![f.B], before)
+      const hr = res.snapshot.liveSeats.find((s) => s.seat.roleId === 'hr')!.seat
+      const feed = f.stored().scopes![f.A].meetingFeed
+      assert.equal(feed.length, 1)
+      const msg = feed[0]
+      assert.match(msg.id, /^meeting_boss_hr_\w+_[a-z0-9]{4}$/)
+      assert.equal(msg.kind, 'boss')
+      assert.equal(msg.source, 'direct')
+      assert.equal(msg.projectName, '项目甲')
+      assert.equal(msg.scopeKey, f.A)
+      assert.deepEqual(msg.targetSeatIds, [hr.id])
+      assert.deepEqual(msg.targetNames, [hr.name])
+      assert.equal(msg.content, `@${hr.name}（关于 员工） 评估岗位`)
+      assert.deepEqual(msg.attachments, [{ name: file.name, absPath: file.absPath }])
+      assert.equal(msg.unread, false)
+      assert.equal(msg.decisionState, 'replied')
+    } finally { await f.close() }
+  })
+
+  test('V6.2 大厅点名、全员和直聊的往返消息在员工页互通，重启后仍按人和项目隔离', async () => {
+    const { filterSeatConversationMessages } = await import(new URL('../ui/office-views.js', import.meta.url).href)
+    const f = await fixture()
+    try {
+      const scopeKey = f.A
+      const meeting = (prompt: string) => f.worker.request('studio.meetingSend', { scopeKey, prompt, autoHandoff: false })
+      const first = await meeting('@员工 看问题')
+      assert.ok(first.delivered)
+      const id = f.launches[0].id
+      f.finish(id, '已定位')
+      await f.poll()
+      assert.ok((await meeting('@全员 同步')).delivered)
+      f.finish(id, '已同步')
+      await f.poll()
+      assert.ok((await f.dispatch(scopeKey)).outcome.delivered)
+      f.finish(id, '已修复')
+      await f.poll()
+      const check = (snap: Awaited<ReturnType<typeof f.snap>>) => {
+        const thread = filterSeatConversationMessages(snap, 'dev')
+        assert.deepEqual(thread.map((m: { content: string }) => m.content),
+          ['@员工 看问题', '已定位', '@全员 同步', '已同步', '@员工 甲的需求', '已修复'])
+        assert.deepEqual(thread.map((m: { source?: string }) => m.source).filter(Boolean), ['meeting', 'meeting', 'direct'])
+        assert.deepEqual(filterSeatConversationMessages(snap, 'qa'), [thread[2]])
+        assert.deepEqual(filterSeatConversationMessages(snap, 'missing'), [])
+      }
+      check(await f.snap(scopeKey))
+      await f.worker.deactivate()
+      const again = await f.start()
+      try {
+        check(await again.request('studio.snapshot', { scopeKey }))
+        assert.deepEqual((await again.request('studio.snapshot', { scopeKey: f.B })).state.meetingFeed, [])
+      } finally { await again.deactivate() }
+    } finally { await rm(f.root, { recursive: true, force: true }) }
+  })
+
   test('V5.3.1 前后端点名一致，支持中文直连、分隔符、最长姓名且排除邮箱和英文长词', async () => {
     const views = await import(new URL('../ui/office-views.js', import.meta.url).href)
     const seats = ['程序', '程序员', 'Dev', 'UI设计师', 'example', '安人事'].map((name, i) =>
@@ -1694,7 +1828,7 @@ describe('V5 项目隔离红线', () => {
       await writeFile(path.join(actions, 'hire.json'), JSON.stringify({ type: 'add_department', name: '运营组' }), 'utf8')
       const sb = await f.snap(B)
       assert.ok(sb.state.departments.some((d) => d.name === '运营组'))
-      assert.equal(sb.state.meetingFeed?.length, 0)
+      assert.deepEqual(sb.state.meetingFeed?.map((m) => [m.scopeKey, m.kind, m.source]), [[B, 'boss', 'direct']])
       assert.equal((await f.snap(A)).state.meetingFeed?.at(-1)?.kind, 'system')
       await worker.request('studio.voiceStart', { scopeKey: A })
       assert.equal((await worker.request('studio.voiceStop', { scopeKey: B })).ok, false)
@@ -1964,6 +2098,116 @@ describe('V6 聚焦办公室与管理抽屉', () => {
     }
   }
 
+  test('V6.2 员工记录按本人或目标筛选，时间相同时稳定且不改原数组', async () => {
+    const { filterSeatConversationMessages } = await loadViews()
+    const feed = [
+      { seatId: 'dev', createdAt: 4 }, { targetSeatIds: ['dev', 'qa'], createdAt: 2 },
+      { seatId: 'qa', createdAt: 1 }, { seatId: 'dev', createdAt: 2 },
+      { targetSeatIds: ['dev'] }, { seatId: 'dev', scopeKey: 'B' }
+    ]
+    const ordered = [feed[4], feed[1], feed[3], feed[0]]
+    assert.deepEqual(filterSeatConversationMessages({ scopeKey: 'A', state: { meetingFeed: feed } }, 'dev'), ordered)
+    assert.equal(feed[0].createdAt, 4)
+    assert.deepEqual(filterSeatConversationMessages({}, 'dev'), [])
+  })
+
+  test('V6.3 无框对话保留来源、引用附件与真实耗时，仅折叠超长历史回复', async () => {
+    const { renderEmployeeResult } = await loadViews()
+    const employee = { ...dev, seat: { ...dev.seat, name: '开发', hasUnreadReply: true }, lastOutputFull: '末'.repeat(1300) }
+    const boss = { kind: 'boss', targetSeatIds: ['dev'], content: '@开发： 查错' }
+    const group = { ...boss, targetSeatIds: ['dev', 'qa'] }
+    const report = { kind: 'employee_report', seatId: 'dev', modelLabel: payload }
+    const state = { meetingFeed: [
+      { ...boss, source: 'meeting', autoHandoff: true },
+      { ...report, id: 'long', durationMs: 3210, content: '**开头**' + payload.repeat(50) },
+      { ...boss, content: '@开发，' + payload, quoteMessageId: 'q', quoteAuthorName: payload, quotePreview: '摘录' + payload,
+        attachments: [{ name: payload }], autoHandoff: false },
+      { ...group, content: '@全员 同步' }, { ...group, content: '@开发 @质检 复查' },
+      { kind: 'handoff', seatId: 'dev', content: '交接' }, { kind: 'system', seatId: 'dev', content: '⏹ 终止' + payload },
+      { ...report, id: 'lines', durationMs: 72000, content: '行\n'.repeat(30) },
+      { ...report, id: 'last', content: ' ' + employee.lastOutputFull, unread: true }
+    ] }
+    const data = { ...snap, state }
+    const html = renderEmployeeResult(data, employee, false)
+    inOrder(html, 'employee-chat-pane', 'employee-chat-topbar', '执行中', 'btn-seat-load-native',
+      'btn-result-read', '完整对话', '↗ 详情', 'employee-result-body', '会议室</span>', '自动交接',
+      'employee-chat-bubble-user', '>查错<', 'employee-chat-reply', '工作了 3 秒',
+      '<strong>开头</strong>', '交给 质检', '引用 ' + escaped, '摘录' + escaped, '🖼 ' + escaped,
+      '会议室 · @全员', '@全员 同步', '会议室 · 2 人', '@开发 @质检 复查', 'meeting-event-strip', '>交接<',
+      '终止', '工作了 1 分 12 秒', '新回复', '上一轮结果', employee.lastOutputFull, 'btn-employee-scroll-bottom" hidden')
+    assert.ok(!/data-seat-chat-fallback|<img |@开发：|@开发，|data-seat-chat-expand="last"/.test(html))
+    assert.ok(!/employee-result-card|employee-chat-bubble-assistant|btn-quick-handoff|btn-toggle-result|对话记录|仅汇报/.test(html))
+    assert.ok(!html.split('</header>')[0].includes('交给'))
+    assert.equal(html.match(/is-collapsed/g)?.length, 2)
+    assert.equal(html.match(/会议室<\/span>/g)?.length, 2)
+    assert.equal(html.match(/meeting-event-strip/g)?.length, 2)
+    const expanded = renderEmployeeResult(data, employee, true, { expandedSeatChatIds: new Set(['long']) })
+    assert.match(expanded, /data-seat-chat-expand="long" aria-expanded="true">收起全文/)
+    assert.match(expanded, /data-seat-chat-expand="lines" aria-expanded="false">展开全文/)
+  })
+
+  test('V6.3 每条回复独立操作，菜单含所有其他同事，单聊气泡无时间或身份噪音', async () => {
+    const { renderEmployeeResult, renderCommandDock } = await loadViews()
+    const sel = { ...dev, liveStatus: 'idle', modelDisplayLabel: '模型' + payload, lastOutputFull: '',
+      seat: { ...dev.seat, name: '开发' } }
+    const other = { ...qa, seat: { ...qa.seat, id: 'hr' + payload, name: '人事' + payload } }
+    const report = { kind: 'employee_report', seatId: 'dev', createdAt: 3000, modelLabel: '旧模型' }
+    const state = { meetingFeed: [
+      { kind: 'boss', content: '@开发 查错', targetSeatIds: ['dev'], createdAt: 100, autoHandoff: false },
+      { ...report, id: 'one', content: '字'.repeat(1200), durationMs: 999, decisionState: 'forwarded' },
+      { ...report, id: 'two' + payload, content: '行\n'.repeat(29) + payload, durationMs: 86400000, unread: true }
+    ] }
+    const data = { ...snap, state, liveSeats: [sel, qa, other] }
+    for (const compact of [false, true]) {
+      const html = renderEmployeeResult(data, sel, compact)
+      assert.equal(html.includes('模型' + escaped), !compact)
+      assert.ok(!/旧模型|工作了|is-collapsed|<img |执行中/.test(html))
+      const user = html.split('employee-chat-msg is-user')[1].split('employee-chat-reply')[0]
+      assert.ok(!/我|仅汇报|自动交接|<time|@开发|employee-chat-meta/.test(user))
+      assert.match(user, /employee-chat-bubble-user[\s\S]*>查错</)
+      const rows = html.split('class="employee-chat-actions"').slice(1)
+      assert.equal(rows.length, 2)
+      for (const [i, id] of ['one', 'two' + escaped].entries()) {
+        inOrder(rows[i], `data-seat-chat-copy="${id}">复制`, `data-seat-chat-quote="${id}"`, '↩',
+          `data-seat-forward-next="${id}">交给 质检 →`, `data-seat-forward-select="${id}"`,
+          '<option value="qa">质检', `<option value="hr${escaped}">人事${escaped}`,
+          i ? `data-seat-chat-read="${id}"` : '已转交', '<time>')
+        assert.ok(!rows[i].includes('<option value="dev">'))
+      }
+    }
+    const employeeQuote = { seatId: 'dev', authorName: payload, content: payload }
+    const dock = renderCommandDock(data, sel, { employeeQuote })
+    inOrder(dock, 'meeting-quote-banner', '引用 ' + escaped, 'btn-employee-clear-quote', 'dock-task-input')
+    assert.ok(!dock.includes('<img '))
+    assert.ok(!renderCommandDock(data, qa, { employeeQuote }).includes('meeting-quote-banner'))
+    const css = await readFile(new URL('../ui/styles.css', import.meta.url), 'utf8')
+    assert.match(css, /\.employee-chat-bubble-user\s*{[^}]*background: #f2f0ec;[^}]*color: var\(--ink\)/)
+    assert.ok(!css.includes('employee-result-card'))
+  })
+
+  test('V6.3 兜底和原生记录无框、安全转义，交接只传正文且不伪造消息 ID', async () => {
+    const { renderEmployeeResult, employeeConversation, employeeForwardInput } = await loadViews()
+    const sel = { ...dev, liveStatus: 'idle', lastOutputFull: '**兜底**' + payload }
+    const data = { ...snap, scopeKey: 'A' }
+    const empty = { ...sel, lastOutputFull: '' }
+    assert.match(renderEmployeeResult(data, empty), /btn-seat-load-native/)
+    const fallback = renderEmployeeResult(data, sel)
+    inOrder(fallback, 'btn-seat-load-native', 'data-seat-chat-fallback="1"', '<strong>兜底</strong>' + escaped,
+      'data-seat-chat-copy=""', 'data-seat-chat-quote=""', 'data-seat-forward-next=""', 'data-seat-forward-select=""')
+    assert.deepEqual(employeeForwardInput(employeeConversation(data, sel).items[0], 'dev', 'qa'),
+      { fromSeatId: 'dev', toSeatId: 'qa', summary: sel.lastOutputFull })
+    const entry = { sessionId: sel.scopedSessionId, turns: ['user', 'tool', 'assistant'].map((role) => ({ role, text: role + payload })) }
+    const ui = { employeeNativeCache: new Map([['A:dev', entry]]) }
+    const native = renderEmployeeResult(data, sel, false, ui)
+    inOrder(native, 'btn-seat-back-feed', '← 返回聊天', 'btn-seat-refresh-native', 'employee-chat-bubble-user', 'user' + escaped,
+      'chat-tool-pill', 'tool' + escaped, 'employee-chat-reply', 'assistant' + escaped, 'data-seat-forward-next=""')
+    assert.ok(!native.includes('<img '))
+    assert.match(renderEmployeeResult(data, sel, false, { ...ui, employeePreferFeed: true }), /兜底/)
+    const feed = { ...data, state: { meetingFeed: [{ kind: 'boss', targetSeatIds: ['dev'], content: '派活' }] } }
+    assert.match(renderEmployeeResult(feed, sel, false, ui), /派活/)
+    assert.match(renderEmployeeResult(feed, sel, false, { ...ui, employeeChatMode: 'native' }), /chat-tool-pill/)
+  })
+
   test('会议室和单人派活在两种宽度均保持结果、运行条、输入框顺序', async () => {
     const views = await loadViews()
     for (const compact of [false, true]) {
@@ -1979,9 +2223,9 @@ describe('V6 聚焦办公室与管理抽屉', () => {
       }
     }
     const idle = { ...qa, liveStatus: 'idle' }
-    const collapsed = views.renderDockLiveFeedback({ ...snap, liveSeats: [idle] }, idle, false, true)
-    assert.match(collapsed, /id="employee-result-body"[^>]* hidden>/)
-    assert.ok(collapsed.includes('<div id="slot-dock-alerts"></div>'))
+    const live = views.renderDockLiveFeedback({ ...snap, liveSeats: [idle] }, idle)
+    assert.match(live, /id="employee-result-body" class="employee-result-body">/)
+    assert.ok(live.includes('<div id="slot-dock-alerts"></div>'))
   })
 
   test('团队页签支持实时状态、快捷配置、官方 Bot 入座与去制度官招人', async () => {

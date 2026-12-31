@@ -11,13 +11,18 @@ import {
   renderAnswerThread,
   renderSeatWorking,
   meetingWorkingText,
+  employeeConversation,
+  employeeForwardInput,
+  employeeForwardKey,
+  renderEmployeeQuote,
+  stripMarkdownForPreview,
+  renderEmployeeChatBody,
   renderEmployeeResultHead,
   renderCommandDock,
   renderComposerAttachmentsMarkup,
   renderCubiclesDrawer,
   employeePlaceholder,
   renderDockNotifications,
-  renderEmployeeResult,
   renderEmptyDeskMenu,
   renderHandoffToggleMarkup,
   renderHrLiveFeedback,
@@ -58,21 +63,29 @@ let lastTeamOverview = ''
 const feedResize = new ResizeObserver(() => {
   if (ui.meetingPinnedBottom) scrollMeetingFeedToBottom(false)
 })
+const employeeChatResize = new ResizeObserver(([{ target }]) => {
+  if (ui.employeeChatPinnedBottom) target.scrollTop = target.scrollHeight
+})
 // A narrow hall may wrap the topbar onto another line.
 const topbarResize = new ResizeObserver(([entry]) => {
   const slot = document.getElementById('slot-toast')
   if (slot) slot.style.top = Math.max(56, entry.target.offsetTop + entry.target.offsetHeight + 4) + 'px'
 })
 let lastDockSig = null
+let employeeNativeReqSeq = 0
 
 function dockSignatures(snap, selected) {
   const seat = selected?.seat
-  const next = seat?.nextSeatId && snap.liveSeats.find((s) => s.seat.id === seat.nextSeatId)
-  // Keep the full string so edits in the middle of a same-length reply are detected.
+  const { items, cache, native, count } = employeeConversation(snap, selected, ui)
+  // Serialize full messages, including durationMs and decisionState, to catch edits of equal length.
   return {
-    reply: selected?.lastOutputFull || selected?.lastOutputPreview,
-    head: JSON.stringify([snap.scopeKey, seat?.id, seat?.name, seat?.look?.outfitColor,
-      selected?.liveStatus, seat?.hasUnreadReply, next?.seat.name, ui.resultCollapsed]),
+    count,
+    chat: JSON.stringify([snap.scopeKey, seat.id, seat.name, selected.scopedSessionId, selected.liveStatus,
+      items, seat.nextSeatId, snap.liveSeats.map(({ seat }) => [seat.id, seat.name]),
+      [...ui.expandedSeatChatIds], [...ui.employeeForwarding], native, cache?.loading, cache?.error]),
+    head: JSON.stringify([seat.id, seat.name, seat.look?.outfitColor, selected.modelDisplayLabel,
+      seat.model, seat.agent, selected.liveStatus, seat.hasUnreadReply, selected.scopedSessionId, native, cache?.loading]),
+    quote: JSON.stringify(ui.employeeQuote),
     alerts: JSON.stringify(snap.liveSeats.flatMap((s) => {
       if (s.liveStatus === 'working') return [[s.seat.id, s.seat.name, s.liveBubbleText,
         s.liveActivityText, s.activeSubtaskCount, s.activeSubtasks]]
@@ -155,7 +168,14 @@ const createUiState = () => ({
   tab: 'office',
   stageExpanded: false,
   selectedSeatId: null,
-  resultCollapsed: false,
+  employeeQuote: null,
+  employeeForwarding: new Set(),
+  employeeChatPinnedBottom: true,
+  employeeChatSavedScrollTop: 0,
+  expandedSeatChatIds: new Set(),
+  employeeChatMode: 'feed',
+  employeePreferFeed: false,
+  employeeNativeCache: new Map(),
   stoppingSeats: new Map(),
   banner: null,
   bannerError: false,
@@ -287,6 +307,7 @@ async function switchLocalScope(scopeKey) {
   closeSuggestMenu()
   stopVoiceTimer()
   void cancelVoiceRecording()
+  employeeNativeReqSeq++
   Object.assign(ui, createUiState())
   dragSeatId = null
   destroyScene()
@@ -375,14 +396,235 @@ function pickDefaultModelForAgent(catalog, agentId) {
 
 function selectSeat(seatId) {
   if (ui.selectedSeatId === seatId) return
+  employeeNativeReqSeq++
+  const key = `${boundScopeKey}:${ui.selectedSeatId}`
+  if (ui.employeeNativeCache.get(key)?.loading) ui.employeeNativeCache.delete(key)
   ui.selectedSeatId = seatId
-  ui.resultCollapsed = false
+  ui.employeeQuote = null
+  resetEmployeeChat()
   ui.dockHandoffOverride = null
   ui.meetingHandoffOverride = null
   if (seatId === null) {
     ui.meetingVisibleLimit = MEETING_DEFAULT_LIMIT
     ui.meetingPinnedBottom = true
   }
+}
+
+function resetEmployeeChat() {
+  ui.employeeChatPinnedBottom = true
+  ui.employeeChatSavedScrollTop = 0
+  ui.employeeChatMode = 'feed'
+  ui.employeePreferFeed = false
+}
+
+async function loadEmployeeNative(sel, force = false) {
+  const sessionId = sel.scopedSessionId
+  if (!sessionId) return
+  const { id: seatId, lastReplyAt } = sel.seat
+  const key = `${snapshot.scopeKey}:${seatId}`
+  const cache = ui.employeeNativeCache.get(key)
+  if (!force && cache?.sessionId === sessionId && cache.lastReplyAt === lastReplyAt) return
+  if (!force && employeeConversation(snapshot, sel, ui).hasBoss) return
+  const epoch = scopeEpoch
+  const reqId = ++employeeNativeReqSeq
+  const entry = { sessionId, lastReplyAt, loading: true, turns: [], text: '', error: '' }
+  ui.employeeNativeCache.set(key, entry)
+  let result
+  try {
+    result = await req('studio.readEmployeeOutput', { seatId })
+  } catch (err) {
+    result = { ok: false, text: err.message }
+  }
+  if (epoch !== scopeEpoch || ui.selectedSeatId !== seatId || reqId !== employeeNativeReqSeq) return
+  const current = snapshot.liveSeats.find((s) => s.seat.id === seatId)
+  if (current?.scopedSessionId !== sessionId || current.seat.lastReplyAt !== lastReplyAt) {
+    ui.employeeNativeCache.delete(key)
+    if (ui.tab === 'office' && current) refreshEmployeeDock(current)
+    return
+  }
+  entry.loading = false
+  entry.fetchedAt = Date.now()
+  if (result?.ok) {
+    entry.turns = result.turns || []
+    entry.text = result.text || ''
+  } else entry.error = result?.text || '读取原会话失败'
+  if (ui.tab === 'office') refreshEmployeeDock(current)
+}
+
+function nearEmployeeBottom(body) {
+  return body.scrollHeight - body.clientHeight - body.scrollTop < 48
+}
+
+function restoreEmployeeScroll(newMessages = false) {
+  const body = document.getElementById('employee-result-body')
+  const jump = document.getElementById('btn-employee-scroll-bottom')
+  if (!body || !jump) return
+  jump.hidden = ui.employeeChatPinnedBottom
+  jump.textContent = newMessages ? '↓ 有新消息' : '↓ 回到最新'
+  if (!ui.employeeChatPinnedBottom) {
+    body.scrollTop = ui.employeeChatSavedScrollTop
+    return
+  }
+  const pin = () => {
+    if (body.isConnected && ui.employeeChatPinnedBottom) body.scrollTop = body.scrollHeight
+  }
+  pin()
+  requestAnimationFrame(() => {
+    pin()
+    requestAnimationFrame(pin)
+  })
+}
+
+async function copyEmployeeReply(content) {
+  try {
+    await navigator.clipboard.writeText(content)
+  } catch {
+    const field = document.createElement('textarea')
+    const focused = document.activeElement
+    field.value = content
+    field.style.cssText = 'position:fixed;top:0;left:0;opacity:0'
+    document.body.append(field)
+    try {
+      field.select()
+      if (!document.execCommand('copy')) throw new Error('复制失败，请手动选择回复文本')
+    } finally {
+      field.remove()
+      focused?.focus({ preventScroll: true })
+    }
+  }
+  setBanner('已复制该条回复')
+}
+
+function setEmployeeQuote(sel, message) {
+  ui.employeeQuote = message ? {
+    seatId: sel.seat.id, messageId: message.id, authorName: sel.seat.name, content: message.content
+  } : null
+  refreshEmployeeDock(sel)
+  const input = getComposerTextarea('dock') || getComposerTextarea('hr')
+  input?.focus({ preventScroll: true })
+}
+
+async function handleEmployeeReply(control, sel) {
+  const row = control.closest('.employee-chat-reply')
+  if (!row || !sel || control.disabled) return
+  const { items } = employeeConversation(snapshot, sel, ui)
+  const data = control.dataset
+  const id = data.seatChatCopy ?? data.seatChatQuote ?? data.seatChatRead ?? data.seatForwardNext ?? data.seatForwardSelect
+  const message = id ? items.find((m) => m.id === id) : items[Number(row.dataset.seatChatIndex)]
+  if (message?.kind !== 'employee_report' || (message.id || '') !== id) return
+  const seatId = sel.seat.id
+  try {
+    if (data.seatChatCopy !== undefined) {
+      await copyEmployeeReply(message.content)
+    } else if (data.seatChatQuote !== undefined) {
+      setEmployeeQuote(sel, message)
+    } else if (data.seatChatRead && message.id) {
+      control.disabled = true
+      try {
+        snapshot = await req('studio.meetingMarkRead', { messageId: message.id })
+        applySurgicalLiveUpdate()
+      } finally {
+        control.disabled = false
+      }
+    } else {
+      const toSeatId = data.seatForwardNext !== undefined ? sel.seat.nextSeatId : control.value
+      if (control.tagName === 'SELECT') control.value = ''
+      const pending = ui.employeeForwarding
+      const key = employeeForwardKey(message, seatId)
+      if (!toSeatId || toSeatId === seatId || pending.has(key)) return
+      pending.add(key)
+      refreshEmployeeDock(sel)
+      try {
+        const res = await req('studio.meetingForward', employeeForwardInput(message, seatId, toSeatId))
+        snapshot = res.snapshot
+        setBanner(res.outcome.detail || (res.outcome.delivered ? '已转交该条回复' : '转交失败'), !res.outcome.delivered)
+      } finally {
+        pending.delete(key)
+        if (pending === ui.employeeForwarding) applySurgicalLiveUpdate()
+      }
+    }
+  } catch (err) {
+    if (err !== staleScope) setBanner(err.message || String(err), true)
+  }
+}
+
+function bindEmployeeChat() {
+  const body = document.getElementById('employee-result-body')
+  if (!body) return
+  employeeChatResize.observe(body)
+  const jump = document.getElementById('btn-employee-scroll-bottom')
+  body.onscroll = () => {
+    ui.employeeChatSavedScrollTop = body.scrollTop
+    ui.employeeChatPinnedBottom = nearEmployeeBottom(body)
+    jump.hidden = ui.employeeChatPinnedBottom
+    if (jump.hidden) jump.textContent = '↓ 回到最新'
+  }
+  jump.onclick = () => {
+    ui.employeeChatPinnedBottom = true
+    restoreEmployeeScroll()
+  }
+  const pane = body.closest('.employee-chat-pane')
+  const currentSeat = () => snapshot.liveSeats.find((s) => s.seat.id === ui.selectedSeatId)
+  document.getElementById('slot-employee-quote').onclick = (event) => {
+    if (event.target.closest('#btn-employee-clear-quote')) setEmployeeQuote(currentSeat(), null)
+  }
+  pane.onchange = (event) => {
+    const select = event.target.closest('[data-seat-forward-select]')
+    if (select) void handleEmployeeReply(select, currentSeat())
+  }
+  pane.onclick = (event) => {
+    const button = event.target.closest('button')
+    if (!button) return
+    const sel = currentSeat()
+    if (button.closest('.employee-chat-actions')) return void handleEmployeeReply(button, sel)
+    const id = button.dataset.seatChatExpand
+    if (id) {
+      if (ui.expandedSeatChatIds.has(id)) ui.expandedSeatChatIds.delete(id)
+      else ui.expandedSeatChatIds.add(id)
+    } else if (button.id === 'btn-seat-back-feed') {
+      ui.employeeChatMode = 'feed'
+      ui.employeePreferFeed = true
+      ui.employeeChatPinnedBottom = true
+    } else if (button.id === 'btn-seat-load-native' || button.id === 'btn-seat-refresh-native') {
+      ui.employeeChatMode = 'native'
+      ui.employeeChatPinnedBottom = true
+      const { cache } = employeeConversation(snapshot, sel, ui)
+      if (button.id === 'btn-seat-refresh-native' || !cache || cache.error || cache.lastReplyAt !== sel.seat.lastReplyAt) {
+        void loadEmployeeNative(sel, true)
+      }
+    } else return
+    refreshEmployeeDock(sel)
+  }
+}
+
+function refreshEmployeeDock(selected, bindActions = true) {
+  const dock = document.getElementById('slot-dock-live')
+  if (!dock || !selected) return
+  const compact = MODE === 'sidebar'
+  const sig = dockSignatures(snapshot, selected)
+  const chatChanged = sig.chat !== lastDockSig?.chat
+  const alertsChanged = sig.alerts !== lastDockSig?.alerts
+  const headChanged = sig.head !== lastDockSig?.head
+  const quoteChanged = sig.quote !== lastDockSig?.quote
+  if (!chatChanged && !alertsChanged && !headChanged && !quoteChanged) return
+
+  const slot = dock.querySelector('#slot-employee-result')
+  const body = slot.querySelector('#employee-result-body')
+  if (chatChanged) {
+    ui.employeeChatPinnedBottom ||= nearEmployeeBottom(body)
+    ui.employeeChatSavedScrollTop = body.scrollTop
+  }
+  if (alertsChanged) dock.querySelector('#slot-dock-alerts').innerHTML = renderDockNotifications(snapshot, selected, compact)
+  if (quoteChanged) dock.querySelector('#slot-employee-quote').innerHTML = renderEmployeeQuote(selected, ui)
+  if (chatChanged) body.innerHTML = renderEmployeeChatBody(snapshot, selected, ui)
+  if (headChanged) {
+    slot.querySelector('.employee-chat-topbar').outerHTML = renderEmployeeResultHead(snapshot, selected, compact, ui)
+    const input = document.getElementById('dock-task-input') || document.getElementById('dock-hr-input')
+    if (input) input.placeholder = employeePlaceholder(selected)
+  }
+  if (chatChanged) restoreEmployeeScroll(sig.count > lastDockSig?.count)
+  lastDockSig = sig
+  if (bindActions) bindLiveStripActions(selected)
 }
 
 function scrollMeetingFeedToBottom(smooth = false) {
@@ -816,16 +1058,6 @@ function bindLiveStripActions(selected) {
       renderDynamic()
     }
   })
-  const toggle = document.getElementById('btn-toggle-result')
-  if (toggle && selected) {
-    toggle.onclick = () => {
-      ui.resultCollapsed = !ui.resultCollapsed
-      document.getElementById('employee-result-body').hidden = ui.resultCollapsed
-      toggle.textContent = ui.resultCollapsed ? '展开 ▾' : '收起 ▴'
-      toggle.setAttribute('aria-expanded', String(!ui.resultCollapsed))
-      lastDockSig = dockSignatures(snapshot, selected)
-    }
-  }
   const markRead = document.getElementById('btn-result-read')
   if (markRead && selected) {
     markRead.onclick = async () => {
@@ -840,7 +1072,7 @@ function bindLiveStripActions(selected) {
       }
     }
   }
-  rootEl.querySelectorAll('#btn-quick-handoff, #drw-handoff-now').forEach((btn) => {
+  rootEl.querySelectorAll('#drw-handoff-now').forEach((btn) => {
     btn.onclick = async (e) => {
       e.stopPropagation()
       const res = await req('studio.handoffOutput', {
@@ -876,25 +1108,9 @@ function applySurgicalLiveUpdate() {
   }
 
   // 3. Update dock live working / reply strip ONLY (never touches inputs/selects!)
-  const dockLive = document.getElementById('slot-dock-live')
-  if (dockLive && selected) {
-    const sig = dockSignatures(snap, selected)
-    if (sig.alerts !== lastDockSig?.alerts) {
-      dockLive.querySelector('#slot-dock-alerts').innerHTML = renderDockNotifications(snap, selected, compact)
-    }
-    if (sig.head !== lastDockSig?.head || sig.reply !== lastDockSig?.reply) {
-      const result = dockLive.querySelector('#slot-employee-result')
-      const head = result.querySelector('.employee-result-head')
-      if (head && sig.reply === lastDockSig?.reply) {
-        // Preserve the actual Markdown nodes, including the user's selection.
-        head.outerHTML = renderEmployeeResultHead(snap, selected, compact, ui.resultCollapsed)
-      } else {
-        result.innerHTML = renderEmployeeResult(snap, selected, compact, ui.resultCollapsed)
-      }
-      const input = document.getElementById('dock-task-input') || document.getElementById('dock-hr-input')
-      if (input) input.placeholder = employeePlaceholder(selected)
-    }
-    lastDockSig = sig
+  if (selected && ui.tab === 'office') {
+    void loadEmployeeNative(selected)
+    refreshEmployeeDock(selected, false)
   }
 
   // 4. Update Steward tab live working / reply strip ONLY (never touches form fields!)
@@ -1076,10 +1292,11 @@ function renderDynamic() {
   // 4. Main content below stage
   const mainSlot = document.getElementById('slot-main-content')
   feedResize.disconnect()
+  employeeChatResize.disconnect()
   if (mainSlot) {
     if (showOffice) {
       const previousSeat = mainSlot.querySelector('.seat-pill.selected')?.dataset.selectSeat
-      const resultTop = mainSlot.querySelector('.employee-result-body')?.scrollTop
+      if (selected) void loadEmployeeNative(selected)
       const rowLeft = mainSlot.querySelector('.seat-pill-row')?.scrollLeft || 0
       mainSlot.innerHTML = renderCommandDock(snap, selected, ui, compact)
       const row = mainSlot.querySelector('.seat-pill-row')
@@ -1088,9 +1305,10 @@ function renderDynamic() {
         const pill = row.querySelector('.selected')
         if (pill) row.scrollLeft += pill.getBoundingClientRect().left - row.getBoundingClientRect().left -
           (row.clientWidth - pill.offsetWidth) / 2
-      } else if (resultTop && selected && lastDockSig?.reply === (selected.lastOutputFull || selected.lastOutputPreview)) {
-        const body = mainSlot.querySelector('.employee-result-body')
-        if (body) body.scrollTop = resultTop
+      }
+      if (selected) {
+        bindEmployeeChat()
+        restoreEmployeeScroll()
       }
       if (!selected) {
         lastMeetingWorking = renderMeetingWorkingMarkup(snap, compact)
@@ -2228,6 +2446,13 @@ async function sendComposer(target, seatId) {
   } else {
     input = { seatId, prompt: prompt || '请查看我附带的图片并继续分析处理', focusWindow: false }
   }
+  const quote = (target === 'dock' || target === 'hr') && ui.employeeQuote?.seatId === seatId
+    ? ui.employeeQuote : null
+  if (quote) {
+    const field = target === 'hr' ? 'instruction' : 'prompt'
+    const author = quote.authorName.replace(/\s+/g, ' ')
+    input[field] = `引用 ${author}：${stripMarkdownForPreview(quote.content, 260)}\n\n${input[field]}`
+  }
   if (files.length) input.attachments = stripAttachmentPreviews(files)
 
   const epoch = scopeEpoch
@@ -2257,6 +2482,8 @@ async function sendComposer(target, seatId) {
       if (ui.activeModal === 'answer' && ui.answerSeatId === seatId &&
           !ui.followupDraft && !ui.followupAttachments.length) ui.activeModal = null
     } else {
+      if (quote && ui.employeeQuote === quote) ui.employeeQuote = null
+      if (ui.selectedSeatId === seatId) resetEmployeeChat()
       if (target === 'dock') ui.dockHandoffOverride = null
       ui.newSessionMode = false
     }

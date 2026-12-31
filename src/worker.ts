@@ -152,6 +152,10 @@ function isSilentBotReply(text: string | null | undefined): boolean {
   return !t || /^NO_REPLY$/i.test(t)
 }
 
+function meetingBossId(prefix = 'meeting_boss') {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+}
+
 function appendMeetingMessage(state: CompanyState, msg: MeetingMessage): CompanyState {
   if (msg.kind === 'employee_report' && isSilentBotReply(msg.content)) return state
   const feed = Array.isArray(state.meetingFeed) ? [...state.meetingFeed] : []
@@ -171,7 +175,7 @@ function appendMeetingMessage(state: CompanyState, msg: MeetingMessage): Company
     return state
   }
   feed.push(JSON.parse(JSON.stringify(msg)) as MeetingMessage)
-  return { ...state, meetingFeed: feed.slice(-120) }
+  return { ...state, meetingFeed: feed.slice(-240) }
 }
 
 function meetingUnreadCount(state: CompanyState): number {
@@ -1012,6 +1016,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       }
       if (isSilentBotReply(finalReplyText) || finalReplyText === last || replyText === last || !canUseSessionForScope(id, scopeKey, seat.id)) continue
       const now = Date.now()
+      const elapsed = rt.lastDispatchedAt && now > rt.lastDispatchedAt ? now - rt.lastDispatchedAt : 0
       seat.lastReplyText = finalReplyText
       seat.hasUnreadReply = true
       seat.lastReplyAt = now
@@ -1029,6 +1034,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         isOfficialBot: seat.bindingKind === 'orca-bot',
         modelLabel: formatModelDisplay(cachedCatalog, seat),
         content: finalReplyText,
+        durationMs: elapsed >= 1000 && elapsed < 24 * 60 * 60 * 1000 ? elapsed : null,
         dedupKey: `reply:${seat.id}:${finalReplyText.slice(0, 120)}`,
         unread: true,
         decisionState: 'pending'
@@ -2598,8 +2604,25 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
 
     // Open-ended HR Steward dispatch: works with 0 or N employees!
     const stewardSeat = cur.seats.find((s) => s.locked || s.roleId === 'hr')!
+    const bossLogged = appendMeetingMessage(cur, {
+      id: meetingBossId('meeting_boss_hr'),
+      kind: 'boss',
+      source: 'direct',
+      createdAt: Date.now(),
+      authorName: '老板',
+      targetSeatIds: [stewardSeat.id],
+      targetNames: [stewardSeat.name],
+      content: `@${stewardSeat.name}${targetSeat ? `（关于 ${targetSeat.name}）` : ''} ${content}`,
+      attachments: Array.isArray(attachments)
+        ? attachments.map(({ name, absPath }: ComposerAttachment) => ({ name, absPath }))
+        : [],
+      unread: false,
+      decisionState: 'replied',
+      projectName: company.scopes[scopeKey].meta.workspaceName
+    })
+    await saveState(scopeKey, bossLogged)
     const outcome = await dispatchSeat(
-      cur, scopeKey,
+      bossLogged, scopeKey,
       stewardSeat,
       content,
       `安人事执行：${content.slice(0, 28)}`,
@@ -2739,8 +2762,9 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     const activeProjName = company.scopes[scopeKey].meta.workspaceName
 
     const bossMsg: MeetingMessage = {
-      id: `meeting_boss_${Date.now().toString(36)}`,
+      id: meetingBossId(),
       kind: 'boss',
+      source: 'meeting',
       autoHandoff: input?.autoHandoff ?? null,
       createdAt: Date.now(),
       authorName: '老板',
@@ -2837,6 +2861,10 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       `会议转交：${from.name} → ${to.name}`,
       { upstreamSummary: content, handoffFromSeatId: from.id }
     )
+    // A failed reply handoff leaves the report actionable. Keep legacy boss decisions unchanged.
+    if (!outcome.delivered && (!source || source.kind === 'employee_report')) {
+      return { outcome, snapshot: await buildSnapshot(false, scopeKey) }
+    }
     const latest = projectState(scopeKey)
     let next = latest
     if (source) {
@@ -2924,8 +2952,9 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       }
     }
     const bossLogged = appendMeetingMessage(cur, {
-      id: `meeting_boss_${Date.now().toString(36)}`,
+      id: meetingBossId(),
       kind: 'boss',
+      source: 'direct',
       autoHandoff,
       createdAt: Date.now(),
       authorName: '老板',

@@ -191,6 +191,8 @@ export type MeetingMessage = {
   scopeKey?: string | null
   id: string
   kind: MeetingMessageKind
+  durationMs?: number | null
+  source?: 'meeting' | 'direct'
   createdAt: number
   seatId?: string | null
   authorName: string

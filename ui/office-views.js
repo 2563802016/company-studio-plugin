@@ -345,38 +345,189 @@ export function renderDockNotifications(snap, selected, compact = false) {
   `.trim()
 }
 
-export function renderEmployeeResultHead(snap, sel, compact, collapsed) {
-  const seat = sel.seat
-  const next = !compact && seat.nextSeatId && snap.liveSeats.find((s) => s.seat.id === seat.nextSeatId)
-  return `<header class="employee-result-head">
-      <span class="employee-result-title">
-        <span class="status-dot" style="background:${departmentAccent(seat.look?.outfitColor)}"></span>
-        <strong class="truncate">${esc(seat.name)} 最新结果</strong>
-        ${seat.hasUnreadReply ? '<span class="employee-result-badge">新回复</span>' : ''}
-        ${sel.liveStatus === 'working' ? '<span class="employee-result-badge previous">上一轮结果</span>' : ''}
-      </span>
-      <div class="employee-result-actions">
-        ${seat.hasUnreadReply ? '<button type="button" class="pill-btn mint" id="btn-result-read">✓ 已读</button>' : ''}
-        <button type="button" class="pill-btn" data-watch-seat="${esc(seat.id)}">💬 多轮对话</button>
-        ${!compact ? `<button type="button" class="pill-btn" data-goto-seat="${esc(seat.id)}">↗ 详情</button>` : ''}
-        ${next ? `<button type="button" class="pill-btn" id="btn-quick-handoff">交给 ${esc(next.seat.name)} →</button>` : ''}
-        <button type="button" class="pill-btn" id="btn-toggle-result" aria-controls="employee-result-body" aria-expanded="${!collapsed}">${collapsed ? '展开 ▾' : '收起 ▴'}</button>
-      </div>
-    </header>`
+function renderMeetingEvent(m) {
+  const icon = m.kind === 'handoff' ? '🔀' : m.content.startsWith('⏹') ? '' : '🎉'
+  return `
+    <div class="meeting-event-strip" data-meeting-message="${esc(m.id)}">
+      <span>${icon}</span>
+      <span class="meeting-event-text">${esc(stripMarkdownForPreview(m.content))}</span>
+      <time class="meeting-event-time">${esc(formatMsgTime(m.createdAt))}</time>
+    </div>
+  `
 }
 
-export function renderEmployeeResult(snap, sel, compact, collapsed) {
-  const reply = sel?.lastOutputFull || sel?.lastOutputPreview
-  if (!reply) return ''
-  return `<article class="employee-result-card">
-    ${renderEmployeeResultHead(snap, sel, compact, collapsed)}
-    <div id="employee-result-body" class="employee-result-body md-content"${collapsed ? ' hidden' : ''}>${renderSafeMarkdown(reply)}</div>
+function renderChatTurns(history) {
+  return history.map((t) => {
+    if (t.role === 'user') return `<div class="chat-bubble-user">${esc(t.text)}</div>`
+    if (t.role === 'tool') return `<div class="chat-tool-pill">⚙ 执行工具：${esc(stripMarkdownForPreview(t.text))}</div>`
+    return `<div class="chat-bubble-assistant"><div class="md-content">${renderSafeMarkdown(t.text)}</div></div>`
+  }).join('')
+}
+
+export function filterSeatConversationMessages(snap, seatId) {
+  if (!seatId) return []
+  return (snap?.state?.meetingFeed ?? []).filter((m) =>
+    (!m.scopeKey || !snap.scopeKey || m.scopeKey === snap.scopeKey) &&
+    (m.seatId === seatId || (Array.isArray(m.targetSeatIds) && m.targetSeatIds.includes(seatId)))
+  ).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+}
+
+// Rendering and reply actions share the same ordered messages, including ID-less native turns.
+export function employeeConversation(snap, sel, ui = {}) {
+  const seat = sel.seat
+  const messages = filterSeatConversationMessages(snap, seat.id)
+  const last = messages.findLast((m) => m.kind === 'employee_report')
+  const output = (sel.lastOutputFull || sel.lastOutputPreview || '').trim()
+  const fallback = output && output !== last?.content.trim()
+    ? { kind: 'employee_report', content: output, createdAt: seat.lastReplyAt, unread: seat.hasUnreadReply }
+    : null
+  const key = `${snap.scopeKey}:${seat.id}`
+  const entry = ui.employeeNativeCache?.get(key)
+  const cache = entry && (!entry.sessionId || entry.sessionId === sel.scopedSessionId) ? entry : null
+  const hasBoss = messages.some((m) => m.kind === 'boss')
+  const native = ui.employeeChatMode === 'native' || Boolean(sel.scopedSessionId && !hasBoss && !ui.employeePreferFeed &&
+    cache?.turns?.some((t) => t.role === 'user'))
+  let items = fallback ? [...messages, fallback] : messages
+  if (native) {
+    const turns = cache?.turns?.length ? cache.turns : cache?.text ? [{ role: 'assistant', text: cache.text }] : []
+    items = turns.map((turn) => ({
+      kind: turn.role === 'user' ? 'boss' : turn.role === 'tool' ? 'tool' : 'employee_report',
+      content: turn.text, createdAt: turn.createdAt
+    }))
+  }
+  return { messages, items, key, cache, hasBoss, native, count: items.length }
+}
+
+function renderSeatInstruction(m, seat) {
+  const targets = m.targetSeatIds?.length || 0
+  const source = targets > 1
+    ? /@全员|@all\b/i.test(m.content) ? '会议室 · @全员' : `会议室 · ${targets} 人`
+    : m.source === 'meeting' || m.quoteMessageId ? '会议室' : ''
+  const prefix = `@${seat.name}`
+  const text = targets <= 1 && m.content.startsWith(prefix)
+    ? m.content.slice(prefix.length).replace(/^[\s:：,，]+/, '') || m.content
+    : m.content
+  // Direct sends carry a one-line excerpt in the prompt, meeting messages have structured quote fields.
+  const quoted = m.source === 'direct' && text.match(/^(引用 [^\n]+：[^\n]*)\n\n/)
+  const excerpt = m.quoteAuthorName ? `引用 ${m.quoteAuthorName}：${m.quotePreview || ''}` : quoted?.[1]
+  return `<div class="employee-chat-msg is-user">
+    ${source || m.autoHandoff === true ? `<div class="employee-chat-meta">
+      ${source ? `<span>${esc(source)}</span>` : ''}
+      ${m.autoHandoff === true ? '<span>自动交接</span>' : ''}
+    </div>` : ''}
+    <div class="employee-chat-bubble-user">
+      ${excerpt ? `<div class="employee-chat-quote">${esc(excerpt)}</div>` : ''}
+      <div class="employee-chat-text">${esc(quoted ? text.slice(quoted[0].length) : text)}</div>
+      ${m.attachments?.length ? `<div class="meeting-att-row">${m.attachments.map((a) =>
+        `<span class="meeting-att-chip">🖼 ${esc(a.name)}</span>`).join('')}</div>` : ''}
+    </div>
+  </div>`
+}
+
+function workDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 1000 || ms >= 86400000) return ''
+  const seconds = Math.floor(ms / 1000)
+  return `工作了 ${seconds >= 60 ? Math.floor(seconds / 60) + ' 分 ' : ''}${seconds % 60} 秒`
+}
+
+export function employeeForwardKey(m, seatId) {
+  return JSON.stringify([seatId, m.id || null, m.id ? null : m.content])
+}
+
+export function employeeForwardInput(m, fromSeatId, toSeatId) {
+  return { ...(m.id ? { messageId: m.id } : {}), fromSeatId, toSeatId, summary: m.content }
+}
+
+function renderSeatReply(m, index, latest, sel, ui, colleagues) {
+  const id = esc(m.id)
+  const key = m.id || `native-${sel.seat.id}-${index}`
+  const long = !latest && (m.content.length > 1200 || m.content.split('\n').length > 30)
+  const collapsed = long && !ui.expandedSeatChatIds?.has(key)
+  const duration = workDuration(m.durationMs)
+  const previous = latest && sel.liveStatus === 'working'
+  const next = colleagues.find((s) => s.seat.id === sel.seat.nextSeatId)
+  const disabled = ui.employeeForwarding?.has(employeeForwardKey(m, sel.seat.id)) ? ' disabled' : ''
+  return `<div class="employee-chat-msg employee-chat-reply${latest ? ' is-latest' : ''}" data-seat-chat-index="${index}"${!m.id ? ' data-seat-chat-fallback="1"' : ''}>
+    ${duration || m.unread || previous ? `<div class="employee-chat-meta">
+      ${duration ? `<span class="employee-chat-duration">${esc(duration)}</span>` : ''}
+      ${m.unread ? '<span class="employee-chat-new">新回复</span>' : ''}
+      ${previous ? '<span>上一轮结果</span>' : ''}
+    </div>` : ''}
+    <div class="md-content employee-chat-content${collapsed ? ' is-collapsed' : ''}">${renderSafeMarkdown(m.content)}</div>
+    ${long ? `<button type="button" data-seat-chat-expand="${esc(key)}" aria-expanded="${!collapsed}">${collapsed ? '展开全文 ▾' : '收起全文 ▴'}</button>` : ''}
+    <div class="employee-chat-actions">
+      <button type="button" data-seat-chat-copy="${id}">复制</button>
+      <button type="button" data-seat-chat-quote="${id}" title="引用回复" aria-label="引用回复">↩</button>
+      ${next ? `<button type="button" class="truncate" data-seat-forward-next="${id}"${disabled}>交给 ${esc(next.seat.name)} →</button>` : ''}
+      ${colleagues.length ? `<select data-seat-forward-select="${id}" aria-label="将这条回复交给同事"${disabled}>
+        <option value="">交给… ▾</option>
+        ${colleagues.map(({ seat }) => `<option value="${esc(seat.id)}">${esc(seat.name)}</option>`).join('')}
+      </select>` : ''}
+      ${m.decisionState === 'forwarded' ? '<span>已转交</span>' : ''}
+      ${m.unread && m.id ? `<button type="button" data-seat-chat-read="${id}">✓ 已读</button>` : ''}
+      <time>${esc(formatMsgTime(m.createdAt))}</time>
+    </div>
+  </div>`
+}
+
+export function renderEmployeeChatBody(snap, sel, ui = {}) {
+  const { items, cache, native } = employeeConversation(snap, sel, ui)
+  const colleagues = snap.liveSeats.filter((s) => s.seat.id !== sel.seat.id)
+  const last = items.findLastIndex((m) => m.kind === 'employee_report')
+  const status = cache?.loading ? '正在读取原会话…' : cache?.error || '暂无原会话记录'
+  const feed = items.map((m, index) => {
+    if (m.kind === 'boss') return renderSeatInstruction(m, sel.seat)
+    if (m.kind === 'employee_report') return renderSeatReply(m, index, index === last, sel, ui, colleagues)
+    if (m.kind === 'tool') return `<div class="chat-tool-pill">⚙ ${esc(stripMarkdownForPreview(m.content))}</div>`
+    return renderMeetingEvent(m)
+  }).join('')
+  return `<div class="employee-chat-thread">${feed || (native || cache?.error ? esc(status) : '')}</div>`
+}
+
+export function renderEmployeeResultHead(snap, sel, compact, ui = {}) {
+  const { cache, native } = employeeConversation(snap, sel, ui)
+  const seat = sel.seat
+  const model = sel.modelDisplayLabel || seat.model || seat.agent
+  return `<header class="employee-chat-topbar" id="employee-chat-topbar">
+    <div class="employee-chat-title">
+      <span class="status-dot" style="background:${departmentAccent(seat.look?.outfitColor)}"></span>
+      <strong class="truncate">${esc(seat.name)}</strong>
+      ${!compact && model ? `<span class="truncate">${esc(model)}</span>` : ''}
+      ${sel.liveStatus === 'working' ? '<span class="employee-chat-working">执行中</span>' : ''}
+    </div>
+    <div class="employee-chat-controls">
+      ${native ? `<button type="button" id="btn-seat-back-feed">← 返回聊天</button>
+        <button type="button" id="btn-seat-refresh-native"${cache?.loading ? ' disabled' : ''}>↻ 刷新</button>`
+        : sel.scopedSessionId ? `<button type="button" id="btn-seat-load-native" title="查看原会话与工具调用"${cache?.loading ? ' disabled' : ''}>原会话</button>` : ''}
+      ${seat.hasUnreadReply ? '<button type="button" id="btn-result-read">✓ 已读</button>' : ''}
+      <button type="button" data-watch-seat="${esc(seat.id)}">完整对话</button>
+      ${!compact ? `<button type="button" data-goto-seat="${esc(seat.id)}">↗ 详情</button>` : ''}
+    </div>
+  </header>`
+}
+
+export function renderEmployeeResult(snap, sel, compact, ui = {}) {
+  if (!sel) return ''
+  return `<article class="employee-chat-pane">
+    ${renderEmployeeResultHead(snap, sel, compact, ui)}
+    <div id="employee-result-body" class="employee-result-body">${renderEmployeeChatBody(snap, sel, ui)}</div>
+    <button type="button" class="employee-chat-jump" id="btn-employee-scroll-bottom" hidden>↓ 回到最新</button>
   </article>`
 }
 
-export function renderDockLiveFeedback(snap, selected, compact = false, collapsed = false) {
-  return `<div id="slot-employee-result">${renderEmployeeResult(snap, selected, compact, collapsed)}</div>
-    <div id="slot-dock-alerts">${renderDockNotifications(snap, selected, compact)}</div>`
+export function renderEmployeeQuote(sel, ui) {
+  const quote = ui.employeeQuote
+  if (!quote || quote.seatId !== sel.seat.id) return ''
+  return `<div class="meeting-quote-banner">
+    <span class="truncate"><strong>引用 ${esc(quote.authorName)}</strong>：${esc(stripMarkdownForPreview(quote.content, 140))}</span>
+    <button type="button" class="chip-x" id="btn-employee-clear-quote" title="取消引用">×</button>
+  </div>`
+}
+
+export function renderDockLiveFeedback(snap, selected, compact = false, ui = {}) {
+  return `<div id="slot-employee-result">${renderEmployeeResult(snap, selected, compact, ui)}</div>
+    <div id="slot-dock-alerts">${renderDockNotifications(snap, selected, compact)}</div>
+    <div id="slot-employee-quote">${renderEmployeeQuote(selected, ui)}</div>`
 }
 
 export function employeePlaceholder(sel) {
@@ -764,14 +915,7 @@ export function renderMeetingFeedMarkup(snap, ui, compact = false) {
   return historyBar + shown
     .map((m) => {
       if (m.kind === 'handoff' || m.kind === 'system') {
-        const icon = m.kind === 'handoff' ? '🔀' : m.content.startsWith('⏹') ? '' : '🎉'
-        return `
-          <div class="meeting-event-strip" data-meeting-message="${esc(m.id)}">
-            <span>${icon}</span>
-            <span class="meeting-event-text">${esc(stripMarkdownForPreview(m.content))}</span>
-            <time class="meeting-event-time">${esc(formatMsgTime(m.createdAt))}</time>
-          </div>
-        `
+        return renderMeetingEvent(m)
       }
 
       if (m.kind === 'boss') {
@@ -1072,7 +1216,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
     <div class="command-dock">
       ${renderUnifiedSeatPillRow(snap, sel)}
 
-      <div id="slot-dock-live">${renderDockLiveFeedback(snap, sel, compact, ui.resultCollapsed)}</div>
+      <div id="slot-dock-live">${renderDockLiveFeedback(snap, sel, compact, ui)}</div>
 
       ${
         isHrSelected
@@ -1350,11 +1494,7 @@ export function renderAnswerThread(ls, ui) {
     const text = child ? ui.answerSubtaskText : ui.answerText || ls.lastOutputFull || ls.lastOutputPreview || ''
     return `<div class="md-content">${renderSafeMarkdown(text)}</div>`
   }
-  return `<div class="chat-thread">${history.map((t) => {
-    if (t.role === 'user') return `<div class="chat-bubble-user">${esc(t.text)}</div>`
-    if (t.role === 'tool') return `<div class="chat-tool-pill">⚙ 执行工具：${esc(stripMarkdownForPreview(t.text))}</div>`
-    return `<div class="chat-bubble-assistant"><div class="md-content">${renderSafeMarkdown(t.text)}</div></div>`
-  }).join('')}</div>`
+  return `<div class="chat-thread">${renderChatTurns(history)}</div>`
 }
 
 export function renderAnswerModal(snap, seatId, ui) {
