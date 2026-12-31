@@ -4,6 +4,7 @@ import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { assertLocalPath } from './skill-hunter'
 import type { ComposerAttachment, WorkspaceFileItem } from './protocol'
 
 const SKIP_DIRS = new Set([
@@ -33,7 +34,16 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/jpg': '.jpg',
   'image/webp': '.webp',
   'image/gif': '.gif',
-  'image/bmp': '.bmp'
+  'image/bmp': '.bmp',
+  'image/avif': '.avif',
+  'image/svg+xml': '.svg',
+  'text/markdown': '.md',
+  'text/plain': '.txt',
+  'text/csv': '.csv',
+  'application/json': '.json',
+  'application/pdf': '.pdf',
+  'application/zip': '.zip',
+  'video/mp4': '.mp4'
 }
 
 function fileExistsSync(filePath: string): boolean {
@@ -148,56 +158,75 @@ export async function searchWorkspaceFiles(
   }
 }
 
-function sanitizeBaseName(raw: string | undefined): string {
-  const base = (raw || 'pasted-image')
-    .replace(/\.[^.]+$/, '')
-    .replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 36)
-  return base || 'image'
-}
+export const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024
 
-export async function saveImageAttachment(input: {
+type AttachmentInput = {
   dataBase64: string
+  expectedSize?: number
   mimeType: string
   fileName?: string
   workspaceRoot?: string | null
-}): Promise<ComposerAttachment> {
-  const mime = (input.mimeType || 'image/png').toLowerCase().trim()
-  const ext = MIME_TO_EXT[mime] || '.png'
-  const stripped = input.dataBase64.replace(/^data:[^;]+;base64,/, '').trim()
-  const bytes = Buffer.from(stripped, 'base64')
-  if (bytes.length === 0) {
-    throw new Error('图片内容为空')
-  }
-  if (bytes.length > 16 * 1024 * 1024) {
-    throw new Error('单张图片不能超过 16 MB')
-  }
+}
 
-  const baseDir = input.workspaceRoot
-    ? path.join(path.resolve(input.workspaceRoot), '.orca', 'studio-attachments')
-    : path.join(os.homedir(), '.orca', 'company-studio', 'attachments')
+function isImage(att: Pick<ComposerAttachment, 'kind' | 'mimeType' | 'name'>) {
+  if (att.kind) return att.kind === 'image'
+  return /^image\//i.test(att.mimeType) || /\.(png|jpe?g|webp|gif|bmp|avif|svg|ico|tiff?|heic|heif)$/i.test(att.name)
+}
+
+export async function saveComposerAttachment(input: AttachmentInput): Promise<ComposerAttachment> {
+  const mimeType = input.mimeType?.trim().toLowerCase() || 'application/octet-stream'
+  const name = input.fileName?.trim() || ''
+  if (/[\\/:*?"<>|\x00-\x1f]/.test(name) || /^\.+$/.test(name) ||
+      /^(con|prn|aux|nul|com[0-9¹²³]+|lpt[0-9¹²³]+)\s*(\.|$)/i.test(name)) {
+    throw new Error('文件名无效，请重命名后再添加')
+  }
+  const suffix = name.match(/\.[a-z0-9]{1,10}$/i)?.[0]
+  const ext = suffix?.toLowerCase() || (Object.hasOwn(MIME_TO_EXT, mimeType) ? MIME_TO_EXT[mimeType] : '.bin')
+  const base = suffix ? name.slice(0, -suffix.length) : name
+  const safeBase = base.replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'file'
+  const bytes = Buffer.from(input.dataBase64.replace(/^data:[^,]*;base64,/i, ''), 'base64')
+  if (!bytes.length) throw new Error('文件内容为空')
+  if (bytes.length > MAX_ATTACHMENT_BYTES) throw new Error('单个文件不能超过 16 MB')
+  if (input.expectedSize != null && bytes.length !== input.expectedSize) throw new Error('文件传输不完整，请重新添加')
+  if (!input.workspaceRoot) throw new Error('未找到项目工作区，无法保存附件')
+
+  const root = path.resolve(input.workspaceRoot)
+  const baseDir = await assertLocalPath(root, '.orca', 'studio-attachments')
   await mkdir(baseDir, { recursive: true })
-
   const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14)
-  const rand = Math.random().toString(36).slice(2, 6)
-  const safeBase = sanitizeBaseName(input.fileName)
+  const rand = Math.random().toString(36).slice(2, 10)
   const finalName = `${stamp}-${rand}-${safeBase}${ext}`
   const absPath = path.join(baseDir, finalName)
-  await writeFile(absPath, bytes)
-
-  const relPath = input.workspaceRoot
-    ? path.relative(path.resolve(input.workspaceRoot), absPath).replace(/\\/g, '/')
-    : null
-
+  await writeFile(absPath, bytes, { flag: 'wx' })
   return {
     id: `att_${Date.now().toString(36)}_${rand}`,
     absPath,
-    relPath,
-    name: input.fileName?.trim() || finalName,
-    mimeType: mime,
+    relPath: path.relative(root, absPath).replace(/\\/g, '/'),
+    name: name || finalName,
+    mimeType,
+    kind: isImage({ name: name || finalName, mimeType }) ? 'image' : 'file',
     size: bytes.length
   }
+}
+
+export function saveImageAttachment(input: AttachmentInput) {
+  return saveComposerAttachment(input)
+}
+
+export function attachmentOnlyPrompt(files: readonly ComposerAttachment[] = []) {
+  if (!files.length) return ''
+  return files.every(isImage) ? '请查看附带的图片并按要求推进处理' : '请查看附带的文件并按要求处理'
+}
+
+export function attachmentPromptLines(files: readonly ComposerAttachment[] = []) {
+  if (!files.length) return []
+  return [
+    '',
+    files.every(isImage)
+      ? '## 附带图片附件（请直接使用读取/看图工具查看以下文件）'
+      : '## 附带文件附件（请直接使用读取工具查看以下文件）',
+    ...files.map((att) => `- ${formatFileMentionPath(att.absPath)} （${att.name} · ${att.size} B · 路径：${att.absPath}）`)
+  ]
 }
 
 export function formatFileMentionPath(filePath: string): string {

@@ -22,7 +22,7 @@ import {
   writeEmployeeRuleFile
 } from './skill-hunter'
 import { LOOK_PRESETS } from './templates'
-import { formatFileMentionPath } from './composer-tools'
+import { attachmentPromptLines } from './composer-tools'
 
 const DEPT_PALETTES = [
   { accent: '#5b8cc9', rugTint: '#ebf2fa' },
@@ -552,16 +552,7 @@ export function buildHrGeneralPrompt(input: ProjectPromptContext & {
     input.instruction
   )
 
-  const attachments = input.attachments ?? []
-  if (attachments.length > 0) {
-    lines.push(
-      '',
-      '## 附带图片附件（请直接使用看图/读文件工具查看）',
-      ...attachments.map(
-        (att) => `- ${formatFileMentionPath(att.absPath)} （${att.name} · 路径：${att.absPath}）`
-      )
-    )
-  }
+  lines.push(...attachmentPromptLines(input.attachments))
 
   lines.push(
     '',

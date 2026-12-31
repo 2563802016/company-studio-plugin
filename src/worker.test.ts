@@ -20,6 +20,7 @@ import {
   resolveSeatHomeDir,
   searchCompanySkills
 } from './skill-hunter'
+import { saveComposerAttachment } from './composer-tools'
 import * as workerMod from './worker'
 
 process.env.ORCA_COMPANY_STUDIO_DISABLE_CLI = '1'
@@ -945,6 +946,7 @@ describe('V5 项目隔离红线', () => {
     const messages: { id: string; prompt: string; now?: boolean }[] = []
     const stops: string[] = []
     const failedStops = new Set<string>()
+    const failedSends = new Set<string>()
     const children: OrchestrationWorkerRow[] = []
     const items: BotWorkItemSummary[] = []
     const reads: string[] = []
@@ -1003,6 +1005,7 @@ describe('V5 项目隔离红线', () => {
           sendToExistingSession: async (id, prompt, opts) => {
             sent.push(id)
             messages.push({ id, prompt, now: opts?.now })
+            if (failedSends.has(id)) return { delivered: false, detail: '会话不可用' }
             return { delivered: true, detail: 'ok', steered: opts?.now === true }
           },
           fetchWorktreePs: async () => {
@@ -1052,7 +1055,7 @@ describe('V5 项目隔离红线', () => {
       await rm(root, { recursive: true, force: true })
     }
     return { a, b, A, B, home, root, worker, host, snap, dispatch, finish, launches, sent, opened,
-      child, children, items, reads, botQueries, calls, rows, messages, stops, failedStops,
+      child, children, items, reads, botQueries, calls, rows, messages, stops, failedStops, failedSends,
       start, stored, close, poll: () => poll(), force: (id: string) => { forcedId = id } }
   }
 
@@ -1121,6 +1124,94 @@ describe('V5 项目隔离红线', () => {
     } finally { await f.close() }
   })
 
+  test('V6.4 附件保留中文和安全扩展名，拒绝路径、设备名、空文件与超大文件', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'studio-files-'))
+    try {
+      const save = (fileName: string, mimeType = '', dataBase64 = 'data:;base64,YWJj') =>
+        saveComposerAttachment({ workspaceRoot: root, fileName, mimeType, dataBase64 })
+      for (const [name, mime, ext] of [['需求.MD', '', '.md'], ['配置.json', 'application/octet-stream', '.json'],
+        ['日志.txt', '', '.txt'], ['文档', 'application/pdf', '.pdf'], ['数据.verylongextension', '', '.bin']]) {
+        const file = await save(name, mime)
+        assert.equal(file.kind, 'file')
+        assert.equal(path.dirname(file.absPath), path.join(root, '.orca', 'studio-attachments'))
+        assert.ok(path.basename(file.absPath).includes(name.slice(0, 2)))
+        assert.equal(path.extname(file.absPath), ext)
+        assert.equal(await readFile(file.absPath, 'utf8'), 'abc')
+      }
+      assert.equal((await save('图.JPG')).kind, 'image')
+      assert.equal((await save('截图', 'image/png')).kind, 'image')
+      for (const name of ['../越界.md', '..\\越界.md', 'C:\\绝对路径.txt', 'con.txt', 'PRN', 'aux.zip', 'nul.log', 'COM1.bak.txt', 'lpt9']) {
+        await assert.rejects(save(name), /文件名无效/)
+      }
+      await assert.rejects(save('空.txt', '', ''), /文件内容为空/)
+      await assert.rejects(save('大.zip', '', Buffer.alloc(16 * 1024 * 1024 + 1).toString('base64')), /16 MB/)
+    } finally { await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('V6.4 分块附件按项目与偏移校验，完整写入后不可复用，拒绝不完整文件', async () => {
+    const f = await fixture()
+    try {
+      await f.snap(f.A)
+      await f.snap(f.B)
+      const data = Buffer.alloc(100 * 1024, 0x5a)
+      data.write('测试')
+      const encoded = data.toString('base64')
+      const chunk = 56 * 1024
+      const stage = (scopeKey: string, offset: number, uploadId?: string) =>
+        f.worker.request('studio.stageAttachmentChunk', {
+          scopeKey, offset, uploadId, dataBase64: encoded.slice(offset, offset + chunk)
+        })
+      const { uploadId } = await stage(f.A, 0)
+      await assert.rejects(stage(f.B, chunk, uploadId), /传输失效/)
+      await assert.rejects(stage(f.A, 0, uploadId), /传输失效/)
+      assert.equal((await stage(f.A, chunk, uploadId)).uploadId, uploadId)
+      const save = (scopeKey: string, id: string) => f.worker.request('studio.saveAttachment', {
+        scopeKey, uploadId: id, size: data.length, dataBase64: encoded.slice(2 * chunk), fileName: '大文件.zip', mimeType: ''
+      })
+      await assert.rejects(save(f.B, uploadId), /传输失效/)
+      const file = await save(f.A, uploadId)
+      assert.ok((await readFile(file.absPath)).equals(data))
+      await assert.rejects(save(f.A, uploadId), /传输失效/)
+      await assert.rejects(save(f.A, (await stage(f.A, 0)).uploadId), /传输不完整/)
+    } finally { await f.close() }
+  })
+
+  test('V6.4 会议室与单人派活支持仅附 Markdown，拒绝跨项目，混合附件和人事指令共用文件提示', async () => {
+    const f = await fixture()
+    try {
+      const file = await f.worker.request('studio.saveAttachment', {
+        scopeKey: f.A, dataBase64: 'YWJj', mimeType: '', fileName: '说明.md'
+      })
+      const image = await f.worker.request('studio.saveAttachment', {
+        scopeKey: f.A, dataBase64: 'YWJj', mimeType: 'image/png', fileName: '截图.png'
+      })
+      const args = { scopeKey: f.A, prompt: '', attachments: [file] }
+      const meeting = await f.worker.request('studio.meetingSend', { ...args, targetSeatIds: ['dev'] })
+      assert.ok(meeting.delivered)
+      const direct = await f.worker.request('studio.dispatchTask', { ...args, seatId: 'dev' })
+      assert.ok(direct.outcome.delivered)
+      for (const { prompt } of [f.launches[0], f.messages[0]]) {
+        assert.ok(prompt.includes('请查看附带的文件并按要求处理'))
+        assert.ok(prompt.includes('附带文件附件'))
+        assert.ok(prompt.includes('说明.md · 3 B'))
+        assert.ok(prompt.includes(file.absPath))
+        assert.ok(!prompt.includes('附带图片附件'))
+      }
+      const seat = direct.snapshot.liveSeats.find((s) => s.seat.id === 'dev')!.seat
+      const input = { seat, departmentName: '研发', homeDir: f.home, nextSeat: null, taskTitle: '测试', prompt: '检查' }
+      const mixed = workerMod.buildDispatchPrompt({ ...input, attachments: [file, image] })
+      assert.ok(mixed.includes('附带文件附件') && mixed.includes(image.absPath) && mixed.includes(file.absPath))
+      assert.ok(workerMod.buildDispatchPrompt({ ...input, attachments: [image] }).includes('附带图片附件'))
+      const addressed = await f.worker.request('studio.meetingSend', { ...args, prompt: '@员工 ' })
+      assert.ok(addressed.delivered)
+      assert.ok(f.messages.at(-1)!.prompt.includes('@员工 请查看附带的文件并按要求处理'))
+      await f.worker.request('studio.delegateToSteward', { scopeKey: f.A, instruction: '', attachments: [file, image] })
+      assert.ok(f.launches.at(-1)!.prompt.includes('附带文件附件'))
+      await assert.rejects(f.worker.request('studio.dispatchTask', { ...args, scopeKey: f.B, seatId: 'dev' }), /其他项目的附件/)
+      await assert.rejects(f.worker.request('studio.meetingSend', { ...args, scopeKey: f.B, targetSeatIds: ['dev'] }), /其他项目的附件/)
+    } finally { await f.close() }
+  })
+
   test('V6.2 安人事委派只在源项目记录指令和附件，不刷新 CLI', async () => {
     const f = await fixture()
     try {
@@ -1149,7 +1240,7 @@ describe('V5 项目隔离红线', () => {
       assert.deepEqual(msg.targetSeatIds, [hr.id])
       assert.deepEqual(msg.targetNames, [hr.name])
       assert.equal(msg.content, `@${hr.name}（关于 员工） 评估岗位`)
-      assert.deepEqual(msg.attachments, [{ name: file.name, absPath: file.absPath }])
+      assert.deepEqual(msg.attachments, [{ name: file.name, absPath: file.absPath, kind: 'image' }])
       assert.equal(msg.unread, false)
       assert.equal(msg.decisionState, 'replied')
     } finally { await f.close() }
@@ -1356,7 +1447,7 @@ describe('V5 项目隔离红线', () => {
     }
   })
 
-  test('V5.3 终止项目甲的所有子任务和父会话，禁用交接且不影响乙', async () => {
+  test('V6.4 强停项目甲的所有子任务并请求主聊天停止，禁用交接且不影响乙', async () => {
     const f = await fixture()
     try {
       const a = (await f.dispatch(f.A, true)).outcome.sessionId!
@@ -1381,7 +1472,11 @@ describe('V5 项目隔离红线', () => {
       assert.ok(f.messages[0].prompt.includes('强停 2 个子任务'))
       assert.equal(f.stored().scopes![f.A].seatRuntime.dev.pendingAutoHandoffOverride, false)
       assert.equal(f.stored().scopes![f.B].seatRuntime.dev.pendingAutoHandoffOverride, true)
-      assert.ok(result.snapshot.state.meetingFeed?.some((m) => m.kind === 'system' && m.content.includes('老板已终止')))
+      assert.equal(result.requiresManualStop, true)
+      assert.equal(result.snapshot.liveSeats.find((s) => s.seat.id === 'dev')?.stopRequested, true)
+      assert.match(result.message, /强停 2 个子任务.*发送停止请求.*已禁自动交接.*去原对话停/)
+      assert.ok(!result.message.includes('老板已终止'))
+      assert.ok(result.snapshot.state.meetingFeed?.some((m) => m.kind === 'system' && m.content === result.message))
       assert.equal(result.snapshot.liveSeats.find((s) => s.seat.id === 'dev')?.activeSubtaskCount, 0)
       const other = await f.snap(f.B)
       assert.equal(other.liveSeats.find((s) => s.seat.id === 'dev')?.activeSubtaskCount, 1)
@@ -1397,6 +1492,64 @@ describe('V5 项目隔离红线', () => {
       f.finish(a, '新任务已完成')
       await f.poll()
       assert.equal(f.launches.length, 3)
+    } finally { await f.close() }
+  })
+
+  test('V6.4 同回合重复停止只发送一次指令并写一次系统条，新派活重置标记', async () => {
+    const f = await fixture()
+    try {
+      const id = (await f.dispatch(f.A)).outcome.sessionId!
+      const stop = () => f.worker.request('studio.stopEmployeeWork', { scopeKey: f.A, seatId: 'dev' })
+      const [first, again] = await Promise.all([stop(), stop()])
+      assert.equal(first.requiresManualStop, true)
+      assert.equal(again.ok, false)
+      assert.equal(again.stoppedSubtasks, 0)
+      assert.equal(again.steeredParent, false)
+      assert.equal(again.requiresManualStop, true)
+      assert.equal(again.alreadyRequested, true)
+      assert.equal(f.messages.length, 1)
+      assert.equal(again.snapshot.state.meetingFeed?.filter((m) => m.kind === 'system').length, 1)
+      f.finish(id, '已停止')
+      await f.poll()
+      const next = await f.dispatch(f.A)
+      f.rows.find((r) => r.orcaSessionId === id)!.state = 'working'
+      assert.equal(next.snapshot.liveSeats.find((s) => s.seat.id === 'dev')?.stopRequested, false)
+      assert.equal((await stop()).steeredParent, true)
+      assert.equal(f.messages.filter((m) => m.prompt.includes('老板紧急终止指令')).length, 2)
+    } finally { await f.close() }
+  })
+
+  test('V6.4 停止请求发送失败时提示原因和手动入口，保留交接拦截且不重复发送', async () => {
+    const f = await fixture()
+    try {
+      const id = (await f.dispatch(f.A, true)).outcome.sessionId!
+      f.failedSends.add(id)
+      const stop = () => f.worker.request('studio.stopEmployeeWork', { scopeKey: f.A, seatId: 'dev' })
+      const result = await stop()
+      assert.equal(result.ok, false)
+      assert.equal(result.requiresManualStop, true)
+      assert.match(result.message, /发送停止请求失败.*会话不可用.*去原对话停/)
+      const seat = result.snapshot.liveSeats.find((s) => s.seat.id === 'dev')!
+      assert.equal(seat.stopRequested, true)
+      assert.equal(seat.stopRequestDelivered, false)
+      assert.equal(seat.seat.pendingAutoHandoffOverride, false)
+      assert.match((await stop()).message, /未确认送达/)
+      assert.deepEqual(f.sent, [id])
+    } finally { await f.close() }
+  })
+
+  test('V6.4 仅强停子任务时不唤醒已结束的主聊天', async () => {
+    const f = await fixture()
+    try {
+      const parent = (await f.dispatch(f.A)).outcome.sessionId!
+      f.finish(parent, '主聊天已完成')
+      // The CLI already knows the turn ended, even before the first status poll.
+      f.child('remaining', { coordinatedFrom: parent })
+      const res = await f.worker.request('studio.stopEmployeeWork', { scopeKey: f.A, seatId: 'dev' })
+      assert.equal(res.requiresManualStop, false)
+      assert.equal(res.stoppedSubtasks, 1)
+      assert.match(res.message, /已强停.*1 个子任务/)
+      assert.deepEqual(f.sent, [])
     } finally { await f.close() }
   })
 
@@ -2098,6 +2251,36 @@ describe('V6 聚焦办公室与管理抽屉', () => {
     }
   }
 
+  test('V6.4 运行条和停止事件跳转到原对话，普通事件不显示跳转', async () => {
+    const { renderWorkingStrip, renderMeetingEvent, employeePlaceholder } = await loadViews()
+    const stopped = { ...dev, activeSubtasks: [], stopRequested: true }
+    const bar = renderWorkingStrip([stopped])
+    assert.ok(bar.includes('已发停止 · 请确认原对话') && bar.includes('↗ 去原对话停'))
+    assert.ok(bar.includes('data-goto-seat="dev"') && !bar.includes('data-stop-seat'))
+    assert.ok(employeePlaceholder(stopped).includes('已禁自动交接'))
+    const failed = { ...stopped, stopRequestDelivered: false }
+    assert.match(renderWorkingStrip([failed]), /未确认送达.*去原对话停/s)
+    assert.ok(employeePlaceholder(failed).includes('未确认送达'))
+    const event = { kind: 'system', seatId: payload, content: '⏹ 请点「去原对话停」', createdAt: 1 }
+    assert.ok(renderMeetingEvent(event).includes(`data-goto-seat="${escaped}">↗ 去原对话`))
+    for (const change of [{ kind: 'handoff' }, { seatId: '' }, { content: '其他事件' }]) {
+      assert.ok(!renderMeetingEvent({ ...event, ...change }).includes('data-goto-seat'))
+    }
+  })
+
+  test('V6.4 文件芯片与图片独立编号，文件名与预览地址安全转义', async () => {
+    const { renderComposerAttachmentsMarkup } = await loadViews()
+    const file = { name: payload + '.md', size: 2048, kind: 'file' }
+    const chip = renderComposerAttachmentsMarkup([file])
+    assert.ok(chip.includes('att-file-chip') && chip.includes('>MD<') && chip.includes('2.0 KB'))
+    assert.ok(chip.includes(escaped) && !chip.includes('<img'))
+    assert.ok(renderComposerAttachmentsMarkup([{ ...file, uploading: true }]).includes('保存中…'))
+    const image = { name: '图.png', previewUrl: payload }
+    const html = renderComposerAttachmentsMarkup([file, image, image])
+    assert.ok(html.includes(`<img src="${escaped}"`) && !html.includes(payload))
+    inOrder(html, 'data-rm-att-idx="0"', '#1', 'data-rm-att-idx="1"', '#2', 'data-rm-att-idx="2"')
+  })
+
   test('V6.2 员工记录按本人或目标筛选，时间相同时稳定且不改原数组', async () => {
     const { filterSeatConversationMessages } = await loadViews()
     const feed = [
@@ -2121,7 +2304,7 @@ describe('V6 聚焦办公室与管理抽屉', () => {
       { ...boss, source: 'meeting', autoHandoff: true },
       { ...report, id: 'long', durationMs: 3210, content: '**开头**' + payload.repeat(50) },
       { ...boss, content: '@开发，' + payload, quoteMessageId: 'q', quoteAuthorName: payload, quotePreview: '摘录' + payload,
-        attachments: [{ name: payload }], autoHandoff: false },
+        attachments: [{ name: payload, kind: 'image' }, { name: '说明.md' }], autoHandoff: false },
       { ...group, content: '@全员 同步' }, { ...group, content: '@开发 @质检 复查' },
       { kind: 'handoff', seatId: 'dev', content: '交接' }, { kind: 'system', seatId: 'dev', content: '⏹ 终止' + payload },
       { ...report, id: 'lines', durationMs: 72000, content: '行\n'.repeat(30) },
@@ -2132,7 +2315,7 @@ describe('V6 聚焦办公室与管理抽屉', () => {
     inOrder(html, 'employee-chat-pane', 'employee-chat-topbar', '执行中', 'btn-seat-load-native',
       'btn-result-read', '完整对话', '↗ 详情', 'employee-result-body', '会议室</span>', '自动交接',
       'employee-chat-bubble-user', '>查错<', 'employee-chat-reply', '工作了 3 秒',
-      '<strong>开头</strong>', '交给 质检', '引用 ' + escaped, '摘录' + escaped, '🖼 ' + escaped,
+      '<strong>开头</strong>', '交给 质检', '引用 ' + escaped, '摘录' + escaped, '🖼 ' + escaped, '📄 说明.md',
       '会议室 · @全员', '@全员 同步', '会议室 · 2 人', '@开发 @质检 复查', 'meeting-event-strip', '>交接<',
       '终止', '工作了 1 分 12 秒', '新回复', '上一轮结果', employee.lastOutputFull, 'btn-employee-scroll-bottom" hidden')
     assert.ok(!/data-seat-chat-fallback|<img |@开发：|@开发，|data-seat-chat-expand="last"/.test(html))

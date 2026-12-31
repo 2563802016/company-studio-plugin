@@ -20,6 +20,7 @@ import {
   renderEmployeeResultHead,
   renderCommandDock,
   renderComposerAttachmentsMarkup,
+  isImageAttachment,
   renderCubiclesDrawer,
   employeePlaceholder,
   renderDockNotifications,
@@ -88,7 +89,7 @@ function dockSignatures(snap, selected) {
     quote: JSON.stringify(ui.employeeQuote),
     alerts: JSON.stringify(snap.liveSeats.flatMap((s) => {
       if (s.liveStatus === 'working') return [[s.seat.id, s.seat.name, s.liveBubbleText,
-        s.liveActivityText, s.activeSubtaskCount, s.activeSubtasks]]
+        s.stopRequested, s.stopRequestDelivered, s.liveActivityText, s.activeSubtaskCount, s.activeSubtasks]]
       if (s.liveStatus === 'replied' && s.seat.id !== seat?.id) {
         return [[s.seat.id, s.seat.name, s.lastOutputPreview || s.lastOutputFull]]
       }
@@ -617,8 +618,8 @@ function refreshEmployeeDock(selected, bindActions = true) {
   if (alertsChanged) dock.querySelector('#slot-dock-alerts').innerHTML = renderDockNotifications(snapshot, selected, compact)
   if (quoteChanged) dock.querySelector('#slot-employee-quote').innerHTML = renderEmployeeQuote(selected, ui)
   if (chatChanged) body.innerHTML = renderEmployeeChatBody(snapshot, selected, ui)
-  if (headChanged) {
-    slot.querySelector('.employee-chat-topbar').outerHTML = renderEmployeeResultHead(snapshot, selected, compact, ui)
+  if (headChanged || alertsChanged) {
+    if (headChanged) slot.querySelector('.employee-chat-topbar').outerHTML = renderEmployeeResultHead(snapshot, selected, compact, ui)
     const input = document.getElementById('dock-task-input') || document.getElementById('dock-hr-input')
     if (input) input.placeholder = employeePlaceholder(selected)
   }
@@ -1009,6 +1010,19 @@ function ensureShell() {
   if (zo) zo.onclick = () => sceneCtrl?.zoom(-0.16)
 }
 
+// Capture before a parent reply strip handles the same click as "view progress".
+rootEl.addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-goto-seat]')
+  if (!button) return
+  event.stopPropagation()
+  try {
+    const res = await req('studio.openEmployeeChat', { seatId: button.dataset.gotoSeat })
+    setBanner(res.message, !res.opened)
+  } catch (err) {
+    if (err !== staleScope) setBanner(`打开原对话失败：${err.message || err}`, true)
+  }
+}, { capture: true })
+
 function bindLiveStripActions(selected) {
   rootEl.querySelectorAll('.working-subtask-row').forEach((row) => {
     row.onkeydown = (event) => {
@@ -1022,22 +1036,23 @@ function bindLiveStripActions(selected) {
     const dispatchId = btn.dataset.stopSubtask
     const pending = ui.stoppingSeats
     btn.disabled = pending.has(seatId)
-    if (btn.disabled && pending.get(seatId) === dispatchId) btn.textContent = '终止中…'
+    const stoppingText = dispatchId ? '停止中…' : '请求中…'
+    if (btn.disabled && pending.get(seatId) === dispatchId) btn.textContent = stoppingText
     btn.onclick = async (event) => {
       event.stopPropagation()
       if (pending.has(seatId)) return
       pending.set(seatId, dispatchId)
       btn.disabled = true
-      btn.textContent = '终止中…'
+      btn.textContent = stoppingText
       try {
         const res = dispatchId
           ? await req('studio.stopSubtask', { seatId, dispatchId })
           : await req('studio.stopEmployeeWork', { seatId })
         snapshot = res.snapshot
-        setBanner(res.message, !res.ok)
+        setBanner(res.message, !res.ok || res.requiresManualStop)
       } catch (err) {
         if (pending !== ui.stoppingSeats) return
-        setBanner(`终止失败：${err.message || err}`, true)
+        setBanner(`停止请求失败：${err.message || err}`, true)
       } finally {
         pending.delete(seatId)
       }
@@ -1048,14 +1063,6 @@ function bindLiveStripActions(selected) {
     btn.onclick = (e) => {
       e.stopPropagation()
       void openAnswerModalFor(btn.dataset.watchSeat, btn.dataset.watchSubtask || null)
-    }
-  })
-  rootEl.querySelectorAll('[data-goto-seat]').forEach((btn) => {
-    btn.onclick = async (e) => {
-      e.stopPropagation()
-      const res = await req('studio.openEmployeeChat', { seatId: btn.dataset.gotoSeat })
-      setBanner(res.message, !res.opened)
-      renderDynamic()
     }
   })
   const markRead = document.getElementById('btn-result-read')
@@ -1684,14 +1691,6 @@ function bindMeetingFeedCardEvents() {
     }
   })
 
-  feedEl.querySelectorAll('[data-goto-seat]').forEach((btn) => {
-    btn.onclick = async (e) => {
-      e.stopPropagation()
-      const res = await req('studio.openEmployeeChat', { seatId: btn.dataset.gotoSeat })
-      setBanner(res.message, !res.opened)
-      renderDynamic()
-    }
-  })
 }
 
 function bindMeetingEvents() {
@@ -2410,11 +2409,12 @@ async function sendComposer(target, seatId) {
   closeSuggestMenu()
   const files = getComposerAttachments(target)
   if (files.some((file) => file.uploading || !file.absPath)) {
-    return composerError(target, '图片正在保存中，请稍后再发送')
+    return composerError(target, '附件正在保存中，请稍后再发送')
   }
   const prompt = draft.trim()
   if (!prompt && !files.length) return composerError(target, '请输入要发送的内容')
 
+  const filePrompt = files.some((file) => !isImageAttachment(file)) ? '请查看附带的文件并按要求处理' : ''
   let method = 'studio.dispatchTask'
   let input
   if (target === 'meeting') {
@@ -2431,7 +2431,7 @@ async function sendComposer(target, seatId) {
   } else if (target === 'hr') {
     method = 'studio.delegateToSteward'
     input = {
-      instruction: prompt || '请查看我附带的图片并按要求处理人事与技能安排',
+      instruction: prompt || filePrompt || '请查看我附带的图片并按要求处理人事与技能安排',
       mode: 'general', newSession: ui.newSessionMode
     }
   } else if (target === 'dock') {
@@ -2439,12 +2439,12 @@ async function sendComposer(target, seatId) {
     if (!selected) return composerError(target, '未找到该员工，请刷新后重试')
     const handoff = computeHandoffToggleState([selected], snapshot.liveSeats, ui.dockHandoffOverride)
     input = {
-      seatId, prompt: prompt || '请查看我附带的图片并按岗位职责分析处理',
+      seatId, prompt: prompt || filePrompt || '请查看我附带的图片并按岗位职责分析处理',
       ...(handoff.hasWorkflowLink ? { autoHandoff: handoff.enabled } : {}),
       newSession: ui.newSessionMode, focusWindow: false
     }
   } else {
-    input = { seatId, prompt: prompt || '请查看我附带的图片并继续分析处理', focusWindow: false }
+    input = { seatId, prompt: prompt || filePrompt || '请查看我附带的图片并继续分析处理', focusWindow: false }
   }
   const quote = (target === 'dock' || target === 'hr') && ui.employeeQuote?.seatId === seatId
     ? ui.employeeQuote : null
@@ -2504,7 +2504,7 @@ async function sendComposer(target, seatId) {
 }
 
 // ---------------------------------------------------------------------------
-// Orca-Native Composer Features: @ Mentions, / Slash Skills, Image Paste & Voice
+// Orca-Native Composer Features: @ Mentions, / Slash Skills, File Attachments & Voice
 // ---------------------------------------------------------------------------
 
 function getComposerTextarea(targetKey) {
@@ -2553,8 +2553,9 @@ function setComposerAttachments(targetKey, nextList) {
 }
 
 function stripAttachmentPreviews(list) {
-  return list.map(({ id, absPath, relPath, name, mimeType, size }) => ({
+  return list.map(({ id, absPath, relPath, name, mimeType, kind, size }) => ({
     id,
+    kind,
     absPath,
     relPath: relPath ?? null,
     name,
@@ -2588,60 +2589,114 @@ function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result || ''))
-    reader.onerror = () => reject(new Error('读取图片失败'))
+    reader.onerror = () => reject(new Error('读取文件失败'))
     reader.readAsDataURL(file)
   })
 }
 
-async function ingestImageFiles(targetKey, files, seatId) {
+async function ingestComposerFiles(targetKey, files, seatId) {
   const epoch = scopeEpoch
-  const imageFiles = Array.from(files || []).filter(
-    (f) => f && (String(f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name || ''))
-  )
-  if (imageFiles.length === 0) return
-
-  for (const file of imageFiles) {
-    const tempId = `tmp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
-    let previewUrl = ''
-    try {
-      previewUrl = await readFileAsDataUrl(file)
-      if (epoch !== scopeEpoch) return
-    } catch {
-      continue
-    }
-    const name = file.name || `粘贴截图-${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}.png`
-    const mimeType = file.type || 'image/png'
-    setComposerAttachments(targetKey, [
-      ...getComposerAttachments(targetKey),
-      { id: tempId, name, mimeType, size: file.size || 0, previewUrl, uploading: true, absPath: '' }
-    ])
-    renderAttachmentTrayInPlace(targetKey)
-
-    try {
-      const saved = await req('studio.saveAttachment', {
-        seatId,
-        dataBase64: previewUrl,
-        mimeType,
-        fileName: name
-      })
-      setComposerAttachments(
-        targetKey,
-        getComposerAttachments(targetKey).map((item) =>
-          item.id === tempId ? { ...saved, previewUrl, uploading: false } : item
-        )
-      )
-      renderAttachmentTrayInPlace(targetKey)
-    } catch (err) {
-      if (epoch !== scopeEpoch) return
-      setComposerAttachments(
-        targetKey,
-        getComposerAttachments(targetKey).filter((item) => item.id !== tempId)
-      )
-      renderAttachmentTrayInPlace(targetKey)
-      setBanner(`图片保存失败：${err instanceof Error ? err.message : String(err)}`, true)
-      renderDynamic()
+  const batch = []
+  const errors = new Set()
+  if (files.length > 10) errors.add('一次最多添加 10 个文件，仅处理前 10 个')
+  for (const file of Array.from(files).slice(0, 10)) {
+    if (!file.size) errors.add('无法添加文件夹或空文件，请选择有内容的文件')
+    else if (file.size > 16 * 1024 * 1024) errors.add('单个文件不能超过 16 MB')
+    else {
+      const item = { name: file.name || '附件', mimeType: file.type, size: file.size, uploading: true }
+      batch.push({ file, item })
     }
   }
+  if (errors.size) setBanner([...errors].join('。'), true)
+  if (!batch.length) return
+
+  // Reserve the whole batch before reading so Send cannot race a partial upload.
+  setComposerAttachments(targetKey, [...getComposerAttachments(targetKey), ...batch.map(({ item }) => item)])
+  renderAttachmentTrayInPlace(targetKey)
+  for (const { file, item } of batch) {
+    if (epoch !== scopeEpoch) return
+    if (!getComposerAttachments(targetKey).includes(item)) continue
+    try {
+      const dataBase64 = await readFileAsDataUrl(file)
+      if (epoch !== scopeEpoch) return
+      if (!getComposerAttachments(targetKey).includes(item)) continue
+      if (isImageAttachment(item)) {
+        item.previewUrl = dataBase64
+        renderAttachmentTrayInPlace(targetKey)
+      }
+      // Leave room for the envelope under Orca's 64 KiB message limit, and
+      // pace requests so the other composer controls can still reach the worker.
+      const chunk = 56 * 1024
+      const payload = dataBase64.length > chunk ? dataBase64.slice(dataBase64.indexOf(',') + 1) : dataBase64
+      let uploadId
+      let offset = 0
+      while (payload.length - offset > chunk && getComposerAttachments(targetKey).includes(item)) {
+        const result = await req('studio.stageAttachmentChunk', {
+          ...(uploadId && { uploadId }), offset, dataBase64: payload.slice(offset, offset + chunk)
+        })
+        uploadId = result.uploadId
+        offset += chunk
+        await new Promise((resolve) => setTimeout(resolve, 110))
+        if (epoch !== scopeEpoch) return
+      }
+      if (!getComposerAttachments(targetKey).includes(item)) continue
+      const saved = await req('studio.saveAttachment', {
+        seatId, ...(uploadId && { uploadId }), size: item.size,
+        dataBase64: payload.slice(offset), mimeType: item.mimeType, fileName: item.name
+      })
+      Object.assign(item, saved, { uploading: false })
+      if (!isImageAttachment(item)) {
+        delete item.previewUrl
+        delete item.dataBase64
+      }
+    } catch (err) {
+      if (epoch !== scopeEpoch) return
+      setComposerAttachments(targetKey, getComposerAttachments(targetKey).filter((att) => att !== item))
+      const detail = err?.message || String(err)
+      const reason = /too_large/i.test(`${err?.code} ${detail}`) ? '文件超过插件传输上限，请选择更小的文件'
+        : err?.code === 'rate_limited' ? '插件请求过于频繁，请稍后重新添加' : detail
+      setBanner(`保存「${item.name}」失败：${reason}`, true)
+    }
+    renderAttachmentTrayInPlace(targetKey)
+  }
+}
+
+function transferFiles(data) {
+  const files = new Map()
+  const add = (file) => {
+    if (file) files.set(JSON.stringify([file.name, file.size, file.type, file.lastModified]), file)
+  }
+  for (const file of data.files || []) add(file)
+  for (const item of data.items || []) {
+    if (item.kind === 'file') add(item.getAsFile())
+  }
+  return [...files.values()]
+}
+
+function copiesOnlyFiles(text, files) {
+  if (!text.trim()) return true
+  const names = files.map((file) => file.name).sort()
+  const labels = text.trim().split(/\r\n?|\n/, names.length + 1).map((line) => {
+    let label = line.trim().replace(/^"(.*)"$/, '$1')
+    if (label.startsWith('file://')) {
+      try { label = decodeURIComponent(label.replace(/^file:\/\/[^/]*/, '')) } catch { return line }
+    }
+    return /^(?:[\\/]|[a-z]:[\\/])/i.test(label) ? label.split(/[\\/]/).pop() : label
+  }).sort()
+  return labels.length === names.length && labels.every((label, idx) => label === names[idx])
+}
+
+function isFileDrag(e) {
+  return e.dataTransfer?.files?.length || Array.from(e.dataTransfer?.types || []).includes('Files')
+}
+
+// A missed file drop must never navigate the plugin iframe.
+for (const type of ['dragover', 'drop']) {
+  document.addEventListener(type, (e) => {
+    if (!isFileDrag(e)) return
+    e.preventDefault()
+    if (type === 'drop') document.querySelectorAll('.composer-box.drag-active').forEach((box) => box.classList.remove('drag-active'))
+  })
 }
 
 function formatMentionToken(filePath) {
@@ -3178,48 +3233,30 @@ function bindRichComposer(targetKey, textarea, seatId) {
     }
   }
 
-  // Clipboard image paste (Ctrl+V screenshot / copied image)
-  textarea.addEventListener('paste', (e) => {
-    const items = e.clipboardData?.items
-    if (!items) return
-    const pastedImages = []
-    for (const item of items) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const f = item.getAsFile()
-        if (f) pastedImages.push(f)
-      }
-    }
-    if (pastedImages.length > 0) {
-      const hasPlainText = Boolean(e.clipboardData?.getData('text/plain'))
-      if (!hasPlainText) e.preventDefault()
-      void ingestImageFiles(targetKey, pastedImages, seatId)
-    }
-  })
+  textarea.onpaste = (e) => {
+    if (!e.clipboardData) return
+    const files = transferFiles(e.clipboardData)
+    if (!files.length) return
+    if (copiesOnlyFiles(e.clipboardData.getData('text/plain'), files)) e.preventDefault()
+    void ingestComposerFiles(targetKey, files, seatId)
+  }
 
-  // Drag & Drop images onto composer box
-  const box = rootEl.querySelector(`[data-composer-box="${targetKey}"]`)
-  if (box) {
-    box.ondragover = (e) => {
-      if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files')) {
-        e.preventDefault()
-        box.classList.add('drag-active')
-      }
-    }
-    box.ondragleave = (e) => {
-      if (!box.contains(e.relatedTarget)) box.classList.remove('drag-active')
-    }
-    box.ondrop = (e) => {
-      box.classList.remove('drag-active')
-      if (e.dataTransfer?.files?.length) {
-        const hasImages = Array.from(e.dataTransfer.files).some(
-          (f) => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name || '')
-        )
-        if (hasImages) {
-          e.preventDefault()
-          void ingestImageFiles(targetKey, e.dataTransfer.files, seatId)
-        }
-      }
-    }
+  const box = textarea.closest('.composer-box')
+  box.ondragover = (e) => {
+    if (!isFileDrag(e)) return
+    e.preventDefault()
+    box.classList.add('drag-active')
+  }
+  box.ondragleave = (e) => {
+    if (!box.contains(e.relatedTarget)) box.classList.remove('drag-active')
+  }
+  box.ondrop = (e) => {
+    box.classList.remove('drag-active')
+    if (!isFileDrag(e)) return
+    e.preventDefault()
+    const files = e.dataTransfer.files?.length ? e.dataTransfer.files : transferFiles(e.dataTransfer)
+    if (!files.length) return setBanner('无法读取拖入的文件，请选择单个文件或使用附件按钮', true)
+    void ingestComposerFiles(targetKey, files, seatId)
   }
 
   // Toolbar '@' & '/' trigger buttons
@@ -3228,7 +3265,7 @@ function bindRichComposer(targetKey, textarea, seatId) {
     btn.onclick = () => insertTriggerChar(targetKey, btn.dataset.triggerChar, seatId)
   })
 
-  // Image attach button + hidden file picker
+  // File attach button + hidden file picker
   const filePicker = document.getElementById(`file-picker-${targetKey}`)
   rootEl.querySelectorAll(`[data-attach-trigger="${targetKey}"]`).forEach((btn) => {
     btn.onclick = () => filePicker?.click()
@@ -3236,7 +3273,7 @@ function bindRichComposer(targetKey, textarea, seatId) {
   if (filePicker) {
     filePicker.onchange = () => {
       if (filePicker.files?.length) {
-        void ingestImageFiles(targetKey, filePicker.files, seatId)
+        void ingestComposerFiles(targetKey, filePicker.files, seatId)
         filePicker.value = ''
       }
     }

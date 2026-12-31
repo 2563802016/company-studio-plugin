@@ -2346,6 +2346,8 @@ button {
   flex: 1;
 }
 
+.working-card-main .stop-status { overflow-wrap: anywhere; }
+
 .working-bar {
   position: absolute;
   left: 0;
@@ -2365,7 +2367,7 @@ button {
   animation: studio-bar-slide 1.4s ease-in-out infinite;
 }
 
-/* Orca-Native Composer Extensions: @ / Autocomplete, Image Paste Chips & Voice Input */
+/* Orca-Native Composer Extensions: @ / Autocomplete, Attachment Chips & Voice Input */
 .composer-box.drag-active {
   border-color: var(--sky);
   border-style: dashed;
@@ -2373,8 +2375,27 @@ button {
   box-shadow: 0 0 0 3px rgba(14, 165, 233, 0.14);
 }
 
+.composer-box.drag-active::after {
+  content: '松开即可添加文件到当前对话';
+  position: absolute;
+  z-index: 6;
+  top: 0;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 5px 13px;
+  border-radius: 999px;
+  color: #fff;
+  background: #0369a1;
+  box-shadow: var(--shadow-sm);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 .composer-attachments {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 8px;
   padding-bottom: 4px;
@@ -2383,6 +2404,43 @@ button {
 .composer-attachments:empty {
   display: none;
 }
+
+.att-file-chip {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  max-width: min(230px, 100%);
+  padding: 5px 26px 5px 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 11px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.att-file-ext {
+  flex: none;
+  min-width: 31px;
+  padding: 0 5px;
+  line-height: 30px;
+  border-radius: 7px;
+  background: #e0f2fe;
+  color: #075985;
+  font-size: 10px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.att-file-meta {
+  min-width: 0;
+  display: grid;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+
+.att-file-meta strong { font-size: 12px; color: var(--ink); }
 
 .att-thumb {
   position: relative;
@@ -2411,8 +2469,8 @@ button {
   position: absolute;
   left: 3px;
   bottom: 3px;
-  right: 3px;
-  font-size: 9px;
+  max-width: calc(100% - 6px);
+  font-size: 10px;
   line-height: 1.2;
   padding: 1px 4px;
   border-radius: 5px;
@@ -2952,6 +3010,22 @@ button {
   font-weight: 500;
 }
 
+.pill-btn.event-jump {
+  flex: none;
+  padding: 2px 7px;
+  font-size: 11px;
+  color: #075985;
+}
+
+.meeting-event-strip:has(.event-jump) {
+  border-radius: 14px;
+}
+
+.meeting-event-strip:has(.event-jump) .meeting-event-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .meeting-event-time {
   font-size: 10px;
   color: var(--muted);
@@ -3109,6 +3183,8 @@ button {
 }
 
 .meeting-att-chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-size: 11px;
   color: var(--muted);
   background: rgba(255, 255, 255, 0.72);

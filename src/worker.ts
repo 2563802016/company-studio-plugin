@@ -1,4 +1,5 @@
 ﻿import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
@@ -28,8 +29,10 @@ import type {
   WorkflowStep
 } from './protocol'
 import {
-  formatFileMentionPath,
-  saveImageAttachment,
+  attachmentOnlyPrompt,
+  attachmentPromptLines,
+  MAX_ATTACHMENT_BYTES,
+  saveComposerAttachment,
   searchWorkspaceFiles,
   StudioVoiceManager
 } from './composer-tools'
@@ -381,6 +384,10 @@ export function extractReplyHandoffs(
   return { cleanText: cleaned || String(rawReply || '').trim(), handoffs }
 }
 
+function attachmentSummary({ name, absPath, kind }: ComposerAttachment) {
+  return { name, absPath, kind }
+}
+
 export function buildDispatchPrompt(input: ProjectPromptContext & {
   seat: EmployeeSeat
   departmentName: string
@@ -463,23 +470,14 @@ export function buildDispatchPrompt(input: ProjectPromptContext & {
 
   lines.push('', '## 本次任务要求', input.prompt)
 
-  const attachments = input.attachments ?? []
-  if (attachments.length > 0) {
-    lines.push(
-      '',
-      '## 附带图片附件（请直接使用读取/看图工具查看以下文件）',
-      ...attachments.map(
-        (att) => `- ${formatFileMentionPath(att.absPath)} （${att.name} · 路径：${att.absPath}）`
-      )
-    )
-  }
+  lines.push(...attachmentPromptLines(input.attachments))
 
   if (input.upstreamSummary) lines.push('', '## 上游交付摘要', input.upstreamSummary)
   if (input.bossFeedback) lines.push('', '## 老板修改意见', input.bossFeedback)
   lines.push(
     '',
     '## 交付规范',
-    '1. 严格按岗位职责与上述岗位规则执行，涉及代码请基于当前项目真实文件分析或实现；若包含 @文件路径 或图片附件请务必读取查看。',
+    '1. 严格按岗位职责与上述岗位规则执行，涉及代码请基于当前项目真实文件分析或实现；若包含 @文件路径 或附件请务必读取查看。',
     reportOnly
       ? '2. 完成后向老板分点总结核心产出与关键文件路径。'
       : '2. 完成后用清晰的分点总结核心产出、关键文件路径与下一棒建议。',
@@ -1658,7 +1656,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         void ensureEmployeeHomeFiles(homeDir, { ...effectiveSeat, rules: mergedGlobalRules }).catch(() => {})
       }
 
-      const sessionMatch = findSessionForScopedSeat(scopeKey, seat.id, scope.seatRuntime[seat.id])
+      const rt = scope.seatRuntime[seat.id]
+      const sessionMatch = findSessionForScopedSeat(scopeKey, seat.id, rt)
       const key = runtimeKey(scopeKey, seat.id)
       const activeSubtasks = subtaskMaps.get(scopeKey)?.get(seat.id) ?? []
       const isOptimisticWorking = working(scopeKey, seat.id, subtaskMaps.get(scopeKey))
@@ -1714,6 +1713,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         busyInOtherScopes, hasProjectMemory: projectMemory.hasContent,
         department: dept,
         liveStatus,
+        stopRequested: Boolean(rt?.stopRequested && liveStatus === 'working'),
+        stopRequestDelivered: rt?.stopRequested ? rt.stopRequestDelivered : undefined,
         liveBubbleText,
         liveActivityText: stripMarkdownForPreview(liveActivityText, 180) || null,
         activeSubtasks, activeSubtaskCount: activeSubtasks.length,
@@ -1785,6 +1786,8 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       seats: snap.liveSeats.map((s) => [
         s.seat.id,
         s.liveStatus,
+        s.stopRequested,
+        s.stopRequestDelivered,
         s.liveBubbleText,
         s.liveActivityText ?? '',
         s.activeSubtasks?.map((t) => [t.dispatchId, t.state, t.activityText ?? '']),
@@ -2581,7 +2584,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
 
   handle('studio.delegateToSteward', async ({ targetSeatId, instruction, mode = 'general', ruleScope, newSession, attachments }, scopeKey) => {
     const cur = projectState(scopeKey)
-    const content = instruction.trim()
+    const content = instruction.trim() || (mode === 'general' ? attachmentOnlyPrompt(attachments) : '')
     if (!content) throw new Error('请输入要交给安人事执行的指令')
 
     const candidateTarget = targetSeatId ? cur.seats.find((s) => s.id === targetSeatId) : undefined
@@ -2614,7 +2617,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       targetNames: [stewardSeat.name],
       content: `@${stewardSeat.name}${targetSeat ? `（关于 ${targetSeat.name}）` : ''} ${content}`,
       attachments: Array.isArray(attachments)
-        ? attachments.map(({ name, absPath }: ComposerAttachment) => ({ name, absPath }))
+        ? attachments.map(attachmentSummary)
         : [],
       unread: false,
       decisionState: 'replied',
@@ -2733,9 +2736,16 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     const cur = projectState(scopeKey)
     const rawPrompt = String(input?.prompt ?? '').trim()
     const attachments = Array.isArray(input?.attachments) ? input.attachments : []
-    const prompt = rawPrompt || (attachments.length > 0 ? '请查看附带的图片并按要求推进处理' : '')
     const explicitIds = Array.isArray(input?.targetSeatIds) ? input.targetSeatIds : []
-    const { seatIds: parsedIds } = extractMeetingMentionTargets(prompt, cur.seats, Boolean(input.broadcastAll))
+    const { seatIds: parsedIds } = extractMeetingMentionTargets(rawPrompt, cur.seats, Boolean(input.broadcastAll))
+    // The meeting composer inserts recipients into the draft even for files alone.
+    let prompt = rawPrompt
+    if (attachments.length) {
+      const recipients = new Set(['@全员', '@all', ...cur.seats.map((s) => '@' + s.name.toLowerCase())])
+      if (!prompt || prompt.toLowerCase().split(/\s+/).every((token) => recipients.has(token))) {
+        prompt = [prompt, attachmentOnlyPrompt(attachments)].filter(Boolean).join(' ')
+      }
+    }
     const targetIds = [...new Set([...explicitIds, ...parsedIds])].filter((id) =>
       cur.seats.some((s) => s.id === id)
     )
@@ -2774,7 +2784,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       quoteMessageId: quote?.id ?? null,
       quoteAuthorName: quote?.authorName ?? null,
       quotePreview: quote?.content ? stripMarkdownForPreview(quote.content, 240) : null,
-      attachments: attachments.map((a: ComposerAttachment) => ({ name: a.name, absPath: a.absPath })),
+      attachments: attachments.map(attachmentSummary),
       unread: false,
       decisionState: 'replied',
       projectName: activeProjName
@@ -2951,6 +2961,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
         snapshot: await buildSnapshot(false, scopeKey)
       }
     }
+    if (!prompt?.trim()) prompt = attachmentOnlyPrompt(attachments)
     const bossLogged = appendMeetingMessage(cur, {
       id: meetingBossId(),
       kind: 'boss',
@@ -2962,7 +2973,7 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
       targetNames: [seat.name],
       content: `@${seat.name} ${prompt}`,
       attachments: Array.isArray(attachments)
-        ? attachments.map((a: ComposerAttachment) => ({ name: a.name, absPath: a.absPath }))
+        ? attachments.map(attachmentSummary)
         : [],
       unread: false,
       decisionState: 'replied'
@@ -2992,11 +3003,40 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     return { ...result, files: result.files.filter((_, i) => safe[i]) }
   })
 
-  handle('studio.saveAttachment', async ({ dataBase64, mimeType, fileName }, scopeKey) => {
+  // Keep incomplete uploads in memory. Only the final save resolves the workspace
+  // and writes the file, after rechecking ownership and byte count.
+  const uploads = new Map<string, { scopeKey: string; data: string; timer: NodeJS.Timeout }>()
+  orca.panels.handle('studio.stageAttachmentChunk', async ({ scopeKey, uploadId, offset, dataBase64 }) => {
+    if (!company.scopes[scopeKey] || !dataBase64 || dataBase64.length > 60 * 1024 ||
+        dataBase64.length % 4 || !/^[A-Za-z0-9+/]+$/.test(dataBase64)) throw new Error('附件分块无效')
+    if (!uploadId) {
+      if (offset !== 0 || uploads.size >= 4) throw new Error('正在保存其他附件，请稍后重试')
+      const id = randomUUID()
+      const timer = setTimeout(() => uploads.delete(id), 60000).unref()
+      uploads.set(id, { scopeKey, data: '', timer })
+      uploadId = id
+    }
+    const entry = uploads.get(uploadId)
+    if (!entry || entry.scopeKey !== scopeKey || entry.data.length !== offset) throw new Error('附件传输失效，请重新添加')
+    if ((offset + dataBase64.length) * 3 / 4 > MAX_ATTACHMENT_BYTES) throw new Error('单个文件不能超过 16 MB')
+    entry.data += dataBase64
+    entry.timer.refresh()
+    return { uploadId }
+  })
+
+  handle('studio.saveAttachment', async ({ dataBase64, mimeType, fileName, uploadId, size }, scopeKey) => {
+    if (uploadId) {
+      const entry = uploads.get(uploadId)
+      if (!entry || entry.scopeKey !== scopeKey) throw new Error('附件传输失效，请重新添加')
+      clearTimeout(entry.timer)
+      uploads.delete(uploadId)
+      if (!Number.isSafeInteger(size)) throw new Error('文件大小无效')
+      dataBase64 = entry.data + dataBase64
+    }
     const rootPath = await workspaceRoot(scopeKey)
-    await assertLocalPath(rootPath, '.orca', 'studio-attachments')
-    return saveImageAttachment({
+    return saveComposerAttachment({
       dataBase64,
+      expectedSize: size,
       mimeType,
       fileName,
       workspaceRoot: rootPath
@@ -3107,54 +3147,71 @@ export async function activateStudio(orca: OrcaWorkerApi, sessions: {
     await refreshCliData(true)
     const scope = company.scopes[scopeKey]
     const seat = company.seats.find((s) => s.id === seatId)
-    const active = resolveActiveSubtasksForScope(scopeKey)
-    if (!seat || !working(scopeKey, seatId, active)) {
-      return { ok: false, stoppedSubtasks: 0, steeredParent: false,
+    const tasks = resolveActiveSubtasksForScope(scopeKey).get(seatId) ?? []
+    const key = runtimeKey(scopeKey, seatId)
+    const parent = findSessionForScopedSeat(scopeKey, seatId, scope.seatRuntime[seatId])
+    const parentBusy = parent?.state === 'working' ||
+      (!parent && (optimisticWorkingUntil.get(key) ?? 0) > Date.now())
+    if (!seat || (!parentBusy && !tasks.length)) {
+      optimisticWorkingUntil.delete(key)
+      return { ok: false, stoppedSubtasks: 0, steeredParent: false, requiresManualStop: false,
         message: '当前项目中未找到该员工的运行中任务', snapshot: await buildSnapshot(false, scopeKey) }
     }
     const rt = scope.seatRuntime[seatId] ??= runtimeOf({})
-    const key = runtimeKey(scopeKey, seatId)
     const handle = toOrcaSessionHandle(rt.sessionId)
     const uuid = normalizeSessionUuid(handle)
-    const parentBusy = findSessionForScopedSeat(scopeKey, seatId, rt)?.state === 'working' ||
-      (optimisticWorkingUntil.get(key) ?? 0) > Date.now()
+    if (rt.stopRequested && !tasks.length) {
+      const status = rt.stopRequestDelivered === false ? '停止请求未确认送达' : '已请求停止'
+      return { ok: false, stoppedSubtasks: 0, steeredParent: false, requiresManualStop: true,
+        alreadyRequested: true, message: `「${seat.name}」${status}（已禁自动交接），如仍在运行请点「去原对话停」`,
+        snapshot: await buildSnapshot(false, scopeKey) }
+    }
     // Persist the handoff veto before waiting on any stop command, even if a child fails.
     rt.stopRequested = true
+    rt.stopRequestDelivered = false
     rt.pendingAutoHandoffOverride = false
     optimisticWorkingUntil.delete(key)
     activeTaskNoteBySeat.delete(key)
     if (uuid && canUseSessionForScope(uuid, scopeKey, seatId)) awaitingParentUntil.delete(uuid)
     await persist()
 
-    const tasks = active.get(seatId) ?? []
     let stoppedSubtasks = 0
     for (const st of tasks) {
       const result = await stopChild(scopeKey, seatId, st)
       if (result.ok) stoppedSubtasks++
     }
     const scopeName = scope.meta.workspaceName
-    const stopped = stoppedSubtasks ? `并已强停 ${stoppedSubtasks} 个子任务` : ''
-    let steeredParent = false
-    let parentStatus = ''
-    let ok = stoppedSubtasks === tasks.length
-    if (handle && canUseSessionForScope(handle, scopeKey, seatId) && (parentBusy || stoppedSubtasks)) {
-      const stopPrompt = `[${scopeName}] 【老板紧急终止指令】老板已终止本次任务${stopped}。请立刻停止当前执行，不要再修改项目文件、不要启动新子任务、也不要交接给下一棒同事，简短回复确认已终止即可。`
-      try {
-        const result = await sessions.sendToExistingSession(handle, stopPrompt, { now: true })
-        steeredParent = result.delivered && result.steered === true
-        ok = ok && result.delivered
-        parentStatus = !result.delivered ? '主会话停止指令发送失败' :
-          steeredParent ? '已实时通知主会话停止' : '停止指令已排队，等待主会话确认'
-      } catch {
-        ok = false
-        parentStatus = '主会话停止指令发送失败'
-      }
-    }
     const failed = tasks.length - stoppedSubtasks
-    const confirmed = ok && (!parentStatus || steeredParent)
-    const message = [`⏹ 老板${confirmed ? '已终止' : '请求终止'}「${seat.name}」在「${scopeName}」的当前任务${stopped}`,
-      failed ? `${failed} 个子任务停止失败` : '', parentStatus].filter(Boolean).join('，')
-    return { ok, stoppedSubtasks, steeredParent, message, snapshot: await logStop(scopeKey, seatId, message) }
+    let steeredParent = false
+    let message = stoppedSubtasks
+      ? `⏹ 老板已强停「${seat.name}」在「${scopeName}」的 ${stoppedSubtasks} 个子任务`
+      : `⏹ 「${seat.name}」已禁自动交接`
+    let ok = !failed
+    // --now can only steer a running chat. Never wake an idle parent to stop it.
+    if (parentBusy) {
+      const stopped = stoppedSubtasks ? `已强停 ${stoppedSubtasks} 个子任务，` : ''
+      let status = '停止请求发送失败，未找到本项目的主会话'
+      let delivered = false
+      if (handle && canUseSessionForScope(handle, scopeKey, seatId)) {
+        const stopPrompt = `[${scopeName}] 【老板紧急终止指令】${stopped}请立刻停止当前执行，不要再修改项目文件、不要启动新子任务、也不要交接给下一棒同事，停止后请简短回复确认。`
+        try {
+          const result = await sessions.sendToExistingSession(handle, stopPrompt, { now: true })
+          delivered = result.delivered
+          steeredParent = delivered && result.steered === true
+          status = delivered
+            ? `已向「${seat.name}」发送停止请求${steeredParent ? '' : '（已排队）'}`
+            : `向「${seat.name}」发送停止请求失败：${result.detail}`
+        } catch (err) {
+          status = `向「${seat.name}」发送停止请求失败：${err instanceof Error ? err.message : String(err)}`
+        }
+      }
+      ok = ok && delivered
+      rt.stopRequestDelivered = delivered
+      message = `⏹ ${stopped}${status}（已禁自动交接）。Orca 插件暂不支持强停主聊天，如仍在运行请点「去原对话停」`
+    }
+    if (failed) message += `，${failed} 个子任务停止失败`
+    return { ok, stoppedSubtasks, steeredParent, requiresManualStop: parentBusy,
+      message, snapshot: await logStop(scopeKey, seatId, message) }
   })
 
   handle('studio.readSubtaskOutput', async ({ dispatchId, seatId }, scopeKey) => {

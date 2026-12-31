@@ -134,6 +134,7 @@ export type ScopedSeatRuntime = {
   lastAutoHandoffAt: number | null
   pendingAutoHandoffOverride: boolean | null
   stopRequested?: boolean
+  stopRequestDelivered?: boolean
   activeHandoffFromSeatId?: string | null
   lastDispatchedAt?: number | null
 }
@@ -209,7 +210,7 @@ export type MeetingMessage = {
   quoteMessageId?: string | null
   quoteAuthorName?: string | null
   quotePreview?: string | null
-  attachments?: { name: string; absPath: string }[]
+  attachments?: Pick<ComposerAttachment, 'name' | 'absPath' | 'kind'>[]
   unread?: boolean
   decisionState?: 'pending' | 'replied' | 'forwarded' | 'acknowledged' | 'rejected'
   projectName?: string | null
@@ -291,6 +292,8 @@ export type SubtaskWorkerView = {
 }
 
 export type LiveSeatView = {
+  stopRequested?: boolean
+  stopRequestDelivered?: boolean
   activeSubtasks?: SubtaskWorkerView[]
   activeSubtaskCount?: number
   busyInOtherScopes?: string[]
@@ -378,6 +381,7 @@ export type DispatchOutcome = {
 }
 
 export type ComposerAttachment = {
+  kind?: 'image' | 'file'
   id: string
   absPath: string
   relPath?: string | null
@@ -454,7 +458,7 @@ declare module 'orca' {
     }
     'studio.stopEmployeeWork': {
       input: { scopeKey?: string | null; seatId: string }
-      output: { ok: boolean; stoppedSubtasks: number; steeredParent: boolean; message: string; snapshot: StudioSnapshot }
+      output: { ok: boolean; stoppedSubtasks: number; steeredParent: boolean; requiresManualStop?: boolean; alreadyRequested?: boolean; message: string; snapshot: StudioSnapshot }
     }
     'studio.markReplyRead': { input: { scopeKey?: string | null; seatId: string }; output: StudioSnapshot }
     'studio.meetingSend': {
@@ -550,8 +554,12 @@ declare module 'orca' {
       input: { scopeKey?: string | null; seatId?: string; query: string }
       output: { rootPath: string | null; files: WorkspaceFileItem[] }
     }
+    'studio.stageAttachmentChunk': {
+      input: { scopeKey: string; uploadId?: string; offset: number; dataBase64: string }
+      output: { uploadId: string }
+    }
     'studio.saveAttachment': {
-      input: { scopeKey?: string | null; seatId?: string; dataBase64: string; mimeType: string; fileName?: string }
+      input: { scopeKey?: string | null; seatId?: string; dataBase64: string; mimeType: string; fileName?: string; uploadId?: string; size?: number }
       output: ComposerAttachment
     }
     'studio.voiceStart': {

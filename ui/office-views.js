@@ -39,11 +39,9 @@ const DECISION_META = {
   rejected: { label: '已打回', cls: 'rejected' }
 }
 
-const IMAGE_ATTACH_SVG = `
+const FILE_ATTACH_SVG = `
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <rect width="18" height="18" x="3" y="3" rx="3" ry="3"></rect>
-    <circle cx="9" cy="9" r="2"></circle>
-    <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path>
+    <path d="M21 11.5 12 20.5a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.8-2.8L15 6.3"></path>
   </svg>
 `
 
@@ -290,19 +288,23 @@ export function renderWorkingStrip(liveSeats, compact = false) {
         <div class="working-card-top">
         <div class="working-card-main">
           <span class="spin-ring"></span>
-          <div class="truncate">
-            <strong>${esc(ls.seat.name)} ${ls.activeSubtaskCount ? esc(ls.liveBubbleText) : '工作中'}</strong>
-            <span style="opacity:0.82;"> · ${esc(stripMarkdownForPreview(ls.liveActivityText || ls.liveBubbleText))}</span>
-          </div>
+          ${ls.stopRequested
+            ? `<strong class="stop-status">${esc(ls.seat.name)} ${ls.stopRequestDelivered === false ? '停止请求未确认送达' : '已发停止 · 请确认原对话'}</strong>`
+            : `<div class="truncate">
+                <strong>${esc(ls.seat.name)} ${ls.activeSubtaskCount ? esc(ls.liveBubbleText) : '工作中'}</strong>
+                <span style="opacity:0.82;"> · ${esc(stripMarkdownForPreview(ls.liveActivityText || ls.liveBubbleText))}</span>
+              </div>`}
         </div>
         <div style="display:flex;gap:5px;flex-shrink:0;">
           <button type="button" class="pill-btn" style="padding:3px 9px;font-size:11px;" data-watch-seat="${esc(ls.seat.id)}">看进度</button>
           ${
-            !compact
+            !compact && !ls.stopRequested
               ? `<button type="button" class="pill-btn" style="padding:3px 9px;font-size:11px;" data-goto-seat="${esc(ls.seat.id)}">↗ 详情</button>`
               : ''
           }
-          <button type="button" class="pill-btn danger-soft" data-stop-seat="${esc(ls.seat.id)}">⏹ 终止</button>
+          ${ls.stopRequested
+            ? `<button type="button" class="pill-btn" data-goto-seat="${esc(ls.seat.id)}">↗ 去原对话停</button>`
+            : `<button type="button" class="pill-btn danger-soft" data-stop-seat="${esc(ls.seat.id)}" title="强停子任务，并向主聊天发送停止请求">⏹ 终止</button>`}
         </div>
         </div>
         ${renderSubtaskRows(ls, compact)}
@@ -345,12 +347,14 @@ export function renderDockNotifications(snap, selected, compact = false) {
   `.trim()
 }
 
-function renderMeetingEvent(m) {
+export function renderMeetingEvent(m) {
   const icon = m.kind === 'handoff' ? '🔀' : m.content.startsWith('⏹') ? '' : '🎉'
   return `
     <div class="meeting-event-strip" data-meeting-message="${esc(m.id)}">
       <span>${icon}</span>
       <span class="meeting-event-text">${esc(stripMarkdownForPreview(m.content))}</span>
+      ${m.kind === 'system' && m.seatId && m.content.includes('去原对话')
+        ? `<button type="button" class="pill-btn event-jump" data-goto-seat="${esc(m.seatId)}">↗ 去原对话</button>` : ''}
       <time class="meeting-event-time">${esc(formatMsgTime(m.createdAt))}</time>
     </div>
   `
@@ -419,7 +423,7 @@ function renderSeatInstruction(m, seat) {
       ${excerpt ? `<div class="employee-chat-quote">${esc(excerpt)}</div>` : ''}
       <div class="employee-chat-text">${esc(quoted ? text.slice(quoted[0].length) : text)}</div>
       ${m.attachments?.length ? `<div class="meeting-att-row">${m.attachments.map((a) =>
-        `<span class="meeting-att-chip">🖼 ${esc(a.name)}</span>`).join('')}</div>` : ''}
+        `<span class="meeting-att-chip">${isImageAttachment(a) ? '🖼' : '📄'} ${esc(a.name)}</span>`).join('')}</div>` : ''}
     </div>
   </div>`
 }
@@ -531,13 +535,15 @@ export function renderDockLiveFeedback(snap, selected, compact = false, ui = {})
 }
 
 export function employeePlaceholder(sel) {
+  if (sel.stopRequested && sel.stopRequestDelivered === false) return '停止请求未确认送达（已禁自动交接），请点上方「↗ 去原对话停」'
+  if (sel.stopRequested) return '已发送停止请求（已禁自动交接），若仍在运行请点上方「↗ 去原对话停」'
   if (sel.liveStatus === 'working') {
-    return `「${sel.seat.name}」正在执行中… 直接发消息将实时插话纠偏，也可点上方 ⏹ 终止任务`
+    return `「${sel.seat.name}」正在执行中… 直接发消息将实时插话纠偏，可粘贴或拖入文件/图片，点 ⏹ 终止可请求停止`
   }
   if (sel.seat.locked || sel.seat.roleId === 'hr') {
-    return '直接告诉安人事你想做什么：招程序员并配齐技能包、建部门、连工作流、找 GitHub 技能、制定规则… 支持 @ / 粘贴图片与语音'
+    return '直接告诉安人事你想做什么：招程序员并配齐技能包、建部门、连工作流、找 GitHub 技能、制定规则… 支持 @ / 粘贴或拖入文件/图片与语音'
   }
-  return `给「${sel.seat.name} · ${sel.seat.title}」派活… 输入 @ 引用文件、/ 唤起技能、Ctrl+V 粘贴图片或语音输入`
+  return `给「${sel.seat.name} · ${sel.seat.title}」派活… 输入 @ 引用文件、/ 唤起技能、Ctrl+V 粘贴或拖入文件/图片或语音输入`
 }
 
 export function renderHrLiveFeedback(snap) {
@@ -618,19 +624,39 @@ function renderComposerModelPopover(snap, seat) {
   `
 }
 
+export function isImageAttachment(att) {
+  if (att.kind) return att.kind === 'image'
+  return /^image\//i.test(att.mimeType) || /\.(png|jpe?g|webp|gif|bmp|avif|svg|ico|tiff?|heic|heif)$/i.test(att.name)
+}
+
+function attachmentSize(bytes) {
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${Number(bytes) || 0} B`
+}
+
 export function renderComposerAttachmentsMarkup(attachments) {
-  if (!attachments || attachments.length === 0) return ''
-  return attachments
-    .map(
-      (att, idx) => `
-      <div class="att-thumb${att.uploading ? ' uploading' : ''}" title="${esc(att.name || '图片附件')}">
-        <img src="${esc(att.previewUrl)}" alt="${esc(att.name || 'image')}" />
-        <span class="att-thumb-badge">${att.uploading ? '保存中…' : esc(att.name || '图片')}</span>
-        <button type="button" class="att-remove" data-rm-att-idx="${idx}" title="移除图片">×</button>
+  let imageIndex = 0
+  return (attachments || []).map((att, idx) => {
+    const name = esc(att.name || '附件')
+    const remove = `<button type="button" class="att-remove" data-rm-att-idx="${idx}" title="移除附件" aria-label="移除 ${name}">×</button>`
+    if (isImageAttachment(att)) {
+      imageIndex++
+      return `<div class="att-thumb${att.uploading ? ' uploading' : ''}" title="${name}">
+        ${att.previewUrl ? `<img src="${esc(att.previewUrl)}" alt="${name}" />` : ''}
+        <span class="att-thumb-badge">${att.uploading ? '保存中…' : '#' + imageIndex}</span>
+        ${remove}
+      </div>`
+    }
+    const ext = att.name?.match(/\.([a-z0-9]{1,10})$/i)?.[1].toUpperCase() || 'FILE'
+    return `<div class="att-file-chip" title="${name}">
+      <span class="att-file-ext">${esc(ext)}</span>
+      <div class="att-file-meta"><strong class="truncate">${name}</strong>
+        <span>${att.uploading ? '保存中…' : attachmentSize(att.size)}</span>
       </div>
-    `
-    )
-    .join('')
+      ${remove}
+    </div>`
+  }).join('')
 }
 
 function formatVoiceTimer(sec) {
@@ -940,7 +966,7 @@ export function renderMeetingFeedMarkup(snap, ui, compact = false) {
             <div class="meeting-message-content md-content">${renderSafeMarkdown(m.content)}</div>
             ${
               atts.length > 0
-                ? `<div class="meeting-att-row">${atts.map((a) => `<span class="meeting-att-chip">🖼 ${esc(a.name)}</span>`).join('')}</div>`
+                ? `<div class="meeting-att-row">${atts.map((a) => `<span class="meeting-att-chip">${isImageAttachment(a) ? '🖼' : '📄'} ${esc(a.name)}</span>`).join('')}</div>`
                 : ''
             }
           </article>
@@ -1165,19 +1191,19 @@ export function renderMeetingDock(snap, ui, compact = false) {
         <div class="composer-box" data-composer-box="meeting">
           <div class="composer-suggest-anchor" id="suggest-anchor-meeting"></div>
           <div class="composer-attachments" id="att-tray-meeting">${renderComposerAttachmentsMarkup(ui.meetingAttachments)}</div>
-          <input type="file" id="file-picker-meeting" accept="image/*" multiple style="display:none" />
+          <input type="file" id="file-picker-meeting" multiple style="display:none" />
           <textarea
             class="composer-textarea"
             id="meeting-input"
             rows="2"
-            placeholder="${compact ? '点上方 @员工 派活，支持 / 指令、贴图与语音…' : '在会议室点名派活：点上方 @员工 或输入 @全员 / @同事，支持引用文件、/standup、Ctrl+V 贴图与语音输入…'}"
+            placeholder="${compact ? '点上方 @员工 派活，支持 / 指令、粘贴或拖入文件/图片与语音…' : '在会议室点名派活：点上方 @员工 或输入 @全员 / @同事，支持引用文件、/standup、Ctrl+V 粘贴或拖入文件/图片与语音输入…'}"
           >${esc(ui.meetingDraft || '')}</textarea>
           ${renderSameProjectBusyHint(snap, mentionedIds)}
           <div class="composer-toolbar">
             <div class="composer-tools-left">
               <button type="button" class="composer-icon-btn" data-trigger-char="@" data-trigger-target="meeting" title="点名员工或引用项目文件 (@)">@</button>
               <button type="button" class="composer-icon-btn" data-trigger-char="/" data-trigger-target="meeting" title="技能与会议快捷指令 (/)">/</button>
-              <button type="button" class="composer-icon-btn" data-attach-trigger="meeting" title="添加或 Ctrl+V 粘贴截图">${IMAGE_ATTACH_SVG}</button>
+              <button type="button" class="composer-icon-btn" data-attach-trigger="meeting" title="添加文件或图片（支持拖入 / Ctrl+V 粘贴）">${FILE_ATTACH_SVG}</button>
               <span class="composer-chip" title="当前项目工作区">📁 ${esc(activeProjName)}</span>
               <span class="composer-dispatch-options">
                 <button
@@ -1224,7 +1250,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
         <div class="composer-box" data-composer-box="hr">
           <div class="composer-suggest-anchor" id="suggest-anchor-hr"></div>
           <div class="composer-attachments" id="att-tray-hr">${renderComposerAttachmentsMarkup(ui.hrAttachments)}</div>
-          <input type="file" id="file-picker-hr" accept="image/*" multiple style="display:none" />
+          <input type="file" id="file-picker-hr" multiple style="display:none" />
           <textarea
             class="composer-textarea"
             id="dock-hr-input"
@@ -1235,7 +1261,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
             <div class="composer-tools-left">
               <button type="button" class="composer-icon-btn" data-trigger-char="@" data-trigger-target="hr" title="引用项目文件或员工 (@)">@</button>
               <button type="button" class="composer-icon-btn" data-trigger-char="/" data-trigger-target="hr" title="快捷指令 (/)">/</button>
-              <button type="button" class="composer-icon-btn" data-attach-trigger="hr" title="添加或粘贴图片 (Ctrl+V)">${IMAGE_ATTACH_SVG}</button>
+              <button type="button" class="composer-icon-btn" data-attach-trigger="hr" title="添加文件或图片（支持拖入 / Ctrl+V 粘贴）">${FILE_ATTACH_SVG}</button>
               <button type="button" class="composer-chip" id="btn-open-memory" title="查看或编辑安人事的长期记忆 MEMORY.md">🧠 记忆</button>
               <button type="button" class="composer-chip" id="btn-open-rules">搜 GitHub</button>
               <button
@@ -1266,7 +1292,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
         <div class="composer-box" data-composer-box="dock">
           <div class="composer-suggest-anchor" id="suggest-anchor-dock"></div>
           <div class="composer-attachments" id="att-tray-dock">${renderComposerAttachmentsMarkup(ui.dockAttachments)}</div>
-          <input type="file" id="file-picker-dock" accept="image/*" multiple style="display:none" />
+          <input type="file" id="file-picker-dock" multiple style="display:none" />
           <textarea
             class="composer-textarea"
             id="dock-task-input"
@@ -1278,7 +1304,7 @@ export function renderCommandDock(snap, selected, ui, compact = false) {
             <div class="composer-tools-left">
               <button type="button" class="composer-icon-btn" data-trigger-char="@" data-trigger-target="dock" title="引用项目文件或同事 (@)">@</button>
               <button type="button" class="composer-icon-btn" data-trigger-char="/" data-trigger-target="dock" title="调用已装技能或快捷指令 (/)">/</button>
-              <button type="button" class="composer-icon-btn" data-attach-trigger="dock" title="添加图片或直接 Ctrl+V 粘贴截图">${IMAGE_ATTACH_SVG}</button>
+              <button type="button" class="composer-icon-btn" data-attach-trigger="dock" title="添加文件或图片（支持拖入 / Ctrl+V 粘贴）">${FILE_ATTACH_SVG}</button>
               <span class="composer-chip" title="本次派活所在项目工作区">📁 ${esc(activeProjName)}</span>
               <button type="button" class="composer-chip" id="btn-open-memory" title="查看或编辑该员工的长期记忆 MEMORY.md">🧠 记忆${sel?.memoryJournalCount ? ` (${sel.memoryJournalCount})` : ''}</button>
               ${
@@ -1530,19 +1556,19 @@ export function renderAnswerModal(snap, seatId, ui) {
           <div class="composer-box" data-composer-box="followup" style="padding:8px 10px 7px;">
             <div class="composer-suggest-anchor" id="suggest-anchor-followup"></div>
             <div class="composer-attachments" id="att-tray-followup">${renderComposerAttachmentsMarkup(ui.followupAttachments)}</div>
-            <input type="file" id="file-picker-followup" accept="image/*" multiple style="display:none" />
+            <input type="file" id="file-picker-followup" multiple style="display:none" />
             <textarea
               class="composer-textarea"
               id="answer-followup-input"
               rows="2"
               style="min-height:40px;"
-              placeholder="${child ? '向负责员工发送追问或纠偏指令 → ' : '在局内继续追问'}「${esc(ls.seat.name)}」… 支持 @文件、/技能、粘贴图片或语音输入"
+              placeholder="${child ? '向负责员工发送追问或纠偏指令 → ' : '在局内继续追问'}「${esc(ls.seat.name)}」… 支持 @文件、/技能、粘贴或拖入文件/图片或语音输入"
             >${esc(ui.followupDraft)}</textarea>
             <div class="composer-toolbar">
               <div class="composer-tools-left">
                 <button type="button" class="composer-icon-btn" data-trigger-char="@" data-trigger-target="followup" title="引用项目文件或同事 (@)">@</button>
                 <button type="button" class="composer-icon-btn" data-trigger-char="/" data-trigger-target="followup" title="调用已装技能 (/)">/</button>
-                <button type="button" class="composer-icon-btn" data-attach-trigger="followup" title="添加或粘贴图片 (Ctrl+V)">${IMAGE_ATTACH_SVG}</button>
+                <button type="button" class="composer-icon-btn" data-attach-trigger="followup" title="添加文件或图片（支持拖入 / Ctrl+V 粘贴）">${FILE_ATTACH_SVG}</button>
                 <span class="composer-chip">✦ ${esc(ls.modelDisplayLabel)}</span>
                 ${
                   nextSeat && !child
